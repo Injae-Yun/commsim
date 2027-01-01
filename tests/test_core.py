@@ -1,8 +1,10 @@
-import numpy as np, pytest
+import numpy as np, pytest, torch
 from dataclasses import replace
 from commsim.config import PRESETS, Config, Cable, load
 from commsim.physics import CableSim
 from commsim.estimator import TwistFilter, DeadReckoning
+
+torch.set_num_threads(2)      # more threads only compete with running simulations
 
 
 @pytest.mark.parametrize("name", ["round3", "ribbon20"])
@@ -134,5 +136,5 @@ def test_ribbon_bends_across_its_thin_side():
 
 
 def test_stiffness_is_given_in_physical_units():
-    assert abs(load("configs/round3.yaml").cable.bending_stiffness - 1.5e-4) < 1e-9
+    assert abs(load("configs/round3.yaml").cable.bending_stiffness - 4.0e-4) < 1e-9
     assert abs(load("configs/ribbon20.yaml").cable.torsional_stiffness - 1.1e-4) < 1e-9

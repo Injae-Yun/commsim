@@ -12,8 +12,8 @@ class Cable:
     thickness: float = 0.003        # ribbon: thin side (ignored for round)
     length: float = 1.5
     linear_density: float = 0.012   # kg/m
-    young: float = 3.8e7            # effective modulus, sets bending stiffness
-    shear: float = 1.3e7            # effective modulus, sets torsional stiffness
+    young: float = 1.006e8            # effective modulus, sets bending stiffness
+    shear: float = 3.40e7            # effective modulus, sets torsional stiffness
     damping: float = 0.02
     set_curvature: float = 0.0      # 1/m, bend the cable keeps when laid free (0.1 m radius coil = 10)
     set_twist: float = 0.0          # turns along the whole cable left from earlier use

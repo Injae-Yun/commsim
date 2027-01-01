@@ -28,12 +28,13 @@ python -m commsim.run configs/round3.yaml --method fusion --video out/demo.mp4
 |---|---|---|---|
 | width, thickness, length | m | 0.003, –, 1.5 | 0.020, 0.001, 1.5 |
 | linear_density | kg/m | 0.012 | 0.025 |
-| bending_stiffness (EI) | N·m² | 1.5e-4 | 8.3e-5 |
-| torsional_stiffness (GJ) | N·m² | 1.0e-4 | 1.1e-4 |
+| bending_stiffness (EI) | N·m² | 4.0e-4 | 8.3e-5 |
+| torsional_stiffness (GJ) | N·m² | 2.7e-4 | 1.1e-4 |
 | set_curvature | 1/m | 0 | 0 |
 | set_twist | turns | 0 | 0 |
 
-Density and stiffness are assumed values, not measurements. Training varies both moduli widely around them.
+The round cable's bending stiffness is a rough fit to loop sizes seen in recordings (plausible 1.5e-4 to 1.2e-3).
+All other densities and stiffnesses are assumed. Training varies stiffness widely.
 Not modelled: friction between strands, and bends that build up during a session.
 
 ## Layout

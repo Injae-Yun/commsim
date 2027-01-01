@@ -4,8 +4,8 @@ cable:
   width: 0.003            # diameter
   length: 1.5
   linear_density: 0.012         # kg/m
-  bending_stiffness: 1.5e-4     # N m^2 (assumed, not measured)
-  torsional_stiffness: 1.0e-4   # N m^2 (assumed, not measured)
+  bending_stiffness: 4.0e-4     # N m^2 (rough fit to loop size in recordings, plausible 1.5e-4 .. 1.2e-3)
+  torsional_stiffness: 2.7e-4   # N m^2 (assumed 0.68 x bending)
   set_curvature: 0            # 1/m, bend left from storage; 10 = coil of 0.1 m radius
   set_twist: 0                # turns left in the cable from earlier use
   marker: none            # none | stripe
