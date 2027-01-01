@@ -191,6 +191,20 @@ def test_cable_finder_labels_give_back_the_outline_even_with_a_loop():
     from commsim.finder import target, outline, truth
     curve = lambda t: np.column_stack([100 + 400 * t + 90 * np.sin(8.17 * t), 300 - 90 * np.cos(8.17 * t)])      # crosses itself
     nd = np.column_stack([curve(np.linspace(0, 1, 76)), np.full(76, 5.0), np.ones(76)]); m = torch.from_numpy(np.stack(target(nd)))
-    r, g = outline(torch.stack([(m[0] - .5) * 20, m[1], m[2].clamp(min=.2).log()])).numpy(), truth(nd)
+    r, g = outline(torch.stack([(m[0] - .5) * 20, m[1], m[2].clamp(min=.2).log(), m[3], m[4]]), nd[-1, :2]), truth(nd)
     beside = np.linalg.norm(r[:, None, :2] - curve(np.linspace(0, 1, 5000))[None], axis=2).min(1); along = np.linalg.norm(r[:, :2] - g[:, :2], axis=1)
     assert (r[:, 3] > 0).all() and np.median(beside) < .7 and np.median(along) < 3 and np.median(abs(r[:, 2] - 5)) < .5
+
+
+def test_search_region_contains_the_cable_in_every_camera(tmp_path):
+    from commsim.reach import reachable, project, camera_row
+    from commsim.geometry import CameraModel, FisheyeModel
+    from commsim.config import WallCamera, Camera, Config
+    D = shapes(str(tmp_path / "s")); cfg = Config()
+    for i in range(0, len(D.P), 5):
+        P, rig = D.P[i].numpy(), D.rig[i].numpy(); arena = type("A", (), {"radius": float(rig[5])})
+        for cam, fish in ((CameraModel(Camera(.1, 0, 1.4), 60), False), (FisheyeModel(WallCamera(70), arena), True)):
+            row = camera_row(cam, fish); m = reachable(row, P[0], P[-1], float(rig[3]))
+            for X in P[::5]:
+                p, front = project(row, X); q = (p / 2).astype(int)
+                if front and (q >= 0).all() and (q < 320).all(): assert m[q[1], q[0]]

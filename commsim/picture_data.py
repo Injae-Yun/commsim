@@ -9,7 +9,8 @@ from dataclasses import replace
 import numpy as np
 import cv2
 from .config import WallCamera
-from .general_data import random_rig, with_memory
+from .general_data import random_rig, with_memory, held_out
+from .reach import camera_row
 
 SIZE = 640
 
@@ -58,19 +59,19 @@ def episode(a):
             pos, yaw, _b = an.step(1 / 30); com += np.clip(yaw - goal - com, -.08, .08); sim.advance(1 / 30, pos, yaw, com)
         P = sim.points(); M = sim.material_frames()[1]; M = np.vstack([M, M[-1:]])
         for j, (im, cam) in enumerate(zip([rc.frame(), *rc.wall_frames()], cams)):
-            ok, b = cv2.imencode(".jpg", cv2.resize(im, (SIZE, SIZE), interpolation=cv2.INTER_AREA)[..., ::-1], [1, 92]); out.append((b.tobytes(), label(sim, cam, P, M, j > 0), j > 0))
-    rc.close(); return seed, cfg.cable.section == "round", out
+            ok, b = cv2.imencode(".jpg", cv2.resize(im, (SIZE, SIZE), interpolation=cv2.INTER_AREA)[..., ::-1], [1, 92]); out.append((b.tobytes(), label(sim, cam, P, M, j > 0), j > 0, camera_row(cam, j > 0), np.float32([*P[0], *P[-1], cfg.cable.length, cfg.arena.radius])))
+    rc.close(); return seed, cfg.cable.section == "round", out, held_out(cfg.cable)
 
 
 def generate(out, n, shots, workers, seed0, fixed=None):
-    os.makedirs(os.path.dirname(out) or ".", exist_ok=True); t0 = time.time(); J, L, W, E, Q = [], [], [], [], []
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True); t0 = time.time(); J, L, W, E, Q, C, G, H = ([] for _ in range(8))
     with ProcessPoolExecutor(workers) as ex:
         for f in as_completed([ex.submit(episode, (seed0 + i, shots, fixed)) for i in range(n)]):
             try: r = f.result()
             except Exception as e: print("episode failed:", repr(e)[:200], flush=True); r = None
             if r is None: continue
-            for b, l, w in r[2]: J.append(np.frombuffer(b, np.uint8)); L.append(l); W.append(w); E.append(r[0]); Q.append(r[1])
-    np.savez(out + ".npz", jpg=np.concatenate(J), at=np.cumsum([0] + [len(j) for j in J]), nodes=np.array(L), wall=np.array(W), ep=np.array(E), round=np.array(Q))
+            for b, l, w, c, g in r[2]: J.append(np.frombuffer(b, np.uint8)); L.append(l); W.append(w); E.append(r[0]); Q.append(r[1]); C.append(c); G.append(g); H.append(r[3])
+    np.savez(out + ".npz", jpg=np.concatenate(J), at=np.cumsum([0] + [len(j) for j in J]), nodes=np.array(L), wall=np.array(W), ep=np.array(E), round=np.array(Q), cam=np.array(C), rig=np.array(G), held=np.array(H))
     print(f"{out}: {len(J)} pictures, {len(set(E))} rigs, {sum(len(j) for j in J)/2**30:.2f} GB, {time.time()-t0:.0f}s", flush=True)
 
 
