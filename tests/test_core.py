@@ -161,3 +161,27 @@ def test_cable_stops_swinging_as_fast_as_in_recordings():
     for _ in range(30):
         P = s.points(); s.advance(.1, s.pos, .3, 0); v.append(np.linalg.norm(s.points() - P, axis=1).mean())
     assert np.mean(v[-5:]) < .25 * np.mean(v[:5])
+
+
+def shapes(path):
+    from commsim.shape_data import generate
+    generate(path, 2, 8, 2, 1); from commsim.outline import Shapes
+    return Shapes([path], "cpu")
+
+
+def test_outline_reader_is_mirror_symmetric_and_blind_without_cameras(tmp_path):
+    from commsim.outline import OutlineNet, forward, mirrored, T
+    D = shapes(str(tmp_path / "s")); last = torch.tensor(np.nonzero(D.age >= T - 1)[0])[:6]; torch.manual_seed(0); net = OutlineNet().eval()
+    with torch.no_grad():
+        q, x, y = D.clips(last, "all"); o, v, c, r, p, h, f = q; assert v.all() and torch.isfinite(o).all()
+        o2, c2, p2, h2, f2 = mirrored(o, c, p, h, f); a, b = forward(net, q, x, True), forward(net, [o2, v, c2, r, p2, h2, f2], -x, True); assert torch.allclose(a, b.flip(2), atol=1e-4)
+        q, x, y = D.clips(last, "none"); g = forward(net, q, x); q[0] = torch.randn_like(q[0]); assert torch.allclose(g, forward(net, q, x))
+
+
+def test_outline_directions_agree_with_the_rendering_cameras(tmp_path):
+    from commsim.outline import camera_set, observe
+    from commsim.geometry import FisheyeModel
+    from commsim.config import WallCamera, Arena
+    D = shapes(str(tmp_path / "s")); rig = D.rig[:1].clone(); rig[:, 5] = .4; P = D.P[:1]; cams = camera_set(rig, "walls"); o, v = observe(P, D.M[:1].float(), rig, cams, noise=0)
+    f = FisheyeModel(WallCamera(azimuth_deg=90), Arena()); d = P[0].numpy() - f.p; d /= np.linalg.norm(d, axis=1, keepdims=True)
+    assert np.allclose(o[0, 2, [0, -1], :3].numpy(), d[[0, -1]], atol=5e-3)
