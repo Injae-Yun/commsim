@@ -18,17 +18,10 @@ def rig_vector(cfg):
     return np.array([r, c.width, c.width if r else c.thickness, c.length, cfg.commutator.z, cfg.arena.radius, cfg.animal.kind == "rat"], np.float32)
 
 
-def episode(a):
-    seed, seconds, fixed = a
-    from .physics import CableSim
+def shapes(sim, cfg, rng, seconds):
+    """Runs one rig. Yields the state every 0.2 s while tracking works, or None when the cable passed through itself."""
     from .animal import AnimalMotion
-    rng = np.random.default_rng(seed); cfg = replace(fixed, cable=with_memory(fixed.cable, rng)) if fixed else random_rig(rng)
-    cfg = replace(cfg, animal=replace(cfg.animal, jump_rate=4.0))
-    try:
-        sim = CableSim(cfg)
-    except ValueError:
-        return None
-    an = AnimalMotion(cfg, rng); dt = 1 / 30; com = goal = hold = 0.0; rate = 1.0; seg = dropped = 0; out = []
+    an = AnimalMotion(cfg, rng); dt = 1 / 30; com = goal = hold = 0.0; rate = 1.0; seg = 0
     for i in range(int(seconds * 30)):
         t = i * dt; pos, yaw, blind = an.step(dt)
         # Start anywhere in the range, then change by amounts that do not depend on the present twist.
@@ -37,15 +30,25 @@ def episode(a):
             first = t == 0; goal = rng.uniform(-SPAN, SPAN) if first else float(np.clip(goal + rng.normal(0, 1.2), -SPAN - .4, SPAN + .4))
             hold = t + (START - .5 if first else rng.uniform(.5, 4)); rate = 4.0 if first else rng.uniform(.3, 1.5)
         com += np.clip((yaw - goal) - com, -rate * dt, rate * dt); sim.advance(dt, pos, yaw, com); seg += blind
-        if t < START or i % EVERY or blind or abs(sim.twist) > SPAN + .5:
-            continue
-        if abs(sim.internal_link() - sim.twist) > .5:
-            dropped += 1; continue
+        if t < START or i % EVERY or blind or abs(sim.twist) > SPAN + .5: continue
+        if abs(sim.internal_link() - sim.twist) > .5: yield None; continue
         m = sim.material_frames()[1]
-        out.append((sim.points().astype(np.float32), np.vstack([m, m[-1:]]).astype(np.float16), np.float32([*pos, yaw % 1, sim.twist]), i // EVERY, seg))
+        yield sim.points().astype(np.float32), np.vstack([m, m[-1:]]).astype(np.float16), np.float32([*pos, yaw % 1, sim.twist]), i // EVERY, seg
+
+
+def episode(a):
+    seed, seconds, fixed = a
+    from .physics import CableSim
+    rng = np.random.default_rng(seed); cfg = replace(fixed, cable=with_memory(fixed.cable, rng)) if fixed else random_rig(rng)
+    cfg = replace(cfg, animal=replace(cfg.animal, jump_rate=4.0))
+    try:
+        sim = CableSim(cfg)
+    except ValueError:
+        return None
+    every = list(shapes(sim, cfg, rng, seconds)); out = [v for v in every if v]
     if not out:
         return None
-    P, M, S, T, G = (np.array(v) for v in zip(*out)); return seed, held_out(cfg.cable), rig_vector(cfg), P, M, S, T, G, dropped
+    P, M, S, T, G = (np.array(v) for v in zip(*out)); return seed, held_out(cfg.cable), rig_vector(cfg), P, M, S, T, G, len(every) - len(out)
 
 
 def generate(out, n, seconds, workers, seed0, fixed=None):

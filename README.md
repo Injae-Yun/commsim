@@ -9,8 +9,8 @@ torque sensor, and trains the estimator in a physics simulation where the true t
 *Simulated top camera and two fisheye cameras set into the arena wall. Green dots: true cable position, used as training labels.*
 
 **Status: work in progress, simulation only.** Nothing here has been tested on hardware or on real video with known
-twist. The twist reader has pilot results on ideal outlines. The network that finds the cable in pictures is written but
-not yet evaluated, and the two are not yet connected to the motor controller.
+twist. Simulated wall camera pictures can be turned into a twist estimate, but the cable finder does not yet work on real
+recordings, and the estimate is not yet connected to the motor controller.
 
 ## Why not a torque sensor?
 
@@ -42,22 +42,47 @@ is mainly at low twist. Reproduce with `python tools/torque_bias.py`.
 Separating steps 2 and 3 means the twist reader trains on shapes alone. Cameras are placed at random during training, so
 moving a camera should not require new simulations.
 
-## Pilot results
+## Results
 
-Trained on 680 random rigs. Tested on two cables whose sizes were **excluded from training**, with twist spread over ±5
-turns and unknown stiffness, damping and lasting bends. Outlines are ideal, with 1.5 px noise.
+Both networks were tested on two cables whose sizes were **excluded when training the twist reader**, with twist over
+±5 turns and unknown stiffness, damping and lasting bends. All of this is simulated.
+
+### From pictures
+
+Two wall cameras, 24 rigs per cable. The cable finder's training did include similar cable sizes.
+
+| | Round: exact turn | Round: within 1 | Round: direction | Ribbon: exact turn | Ribbon: direction |
+|---|---|---|---|---|---|
+| No cameras (control) | 17% | 40% | 62% | 19% | 63% |
+| **Pictures** | **43%** | **81%** | **92%** | **82%** | **89%** |
+| Pictures with poor exposure, blur, noise | 41% | 79% | 93% | 79% | 88% |
+| Ideal outlines (upper limit) | 68% | 91% | 99% | 98% | 98% |
+
+The gap to the last row is what better cable detection could still gain.
+
+### From ideal outlines, by camera
+
+Twist reader trained on 2,648 rigs and tested on 60 rigs per cable, with 1.5 px noise.
 
 | Cameras | Round: exact turn | Round: within 1 | Round: direction | Ribbon: exact turn | Ribbon: direction |
 |---|---|---|---|---|---|
-| None (control) | 16% | 33% | 60% | 15% | 57% |
-| Top | 34% | 66% | 92% | 15% | 58% |
-| Two wall | 45% | 78% | 94% | 86% | 90% |
-| Top + two wall | 45% | 80% | 95% | 87% | 90% |
+| None (control) | 16% | 36% | 61% | 18% | 59% |
+| Top | 46% | 82% | 96% | 20% | 63% |
+| Two wall | 64% | 89% | 98% | 95% | 97% |
+| Top + two wall | 65% | 91% | 98% | 95% | 98% |
 
-- **Wall cameras matter most for the ribbon.** From above it was no better than the control.
+- **Wall cameras matter most for the ribbon.** From above it was barely better than the control.
 - **For the round cable, direction is easier than the exact count.**
 - **The control is essential.** Earlier versions scored well without looking at the cable, because the recent direction
   of turning gave the answer away. Every evaluation now includes a run with the cameras off.
+
+### What does not work yet
+
+- **Real recordings.** On the top-view recordings described below, the finder marked parts of the cable on the floor but also
+  marked equipment and furniture outside the arena. Its output there is not usable. It was trained only on simulated rooms.
+- **Top camera pictures.** The finder puts points off the cable too often from above, so the picture test uses wall cameras only.
+- **Knowing when it is unsure.** When the reader was over 90% confident on pictures of the round cable, it was right 89% of
+  the time, but it was that confident in only 7% of cases.
 
 ## Where the numbers come from
 
@@ -150,7 +175,7 @@ than going from four to eight.
 - The same ends and the same twist can give different shapes, depending on the cable's past. This limits any method that
   relies on shape, and is strongest for ribbons.
 - Animal motion is a simple walking and jumping model, not fitted to tracked animals.
-- Pilot accuracy assumes the cable was found correctly. Results from pictures will probably be lower.
+- Simulated pictures are cleaner than real ones, so accuracy on a real rig will probably be lower.
 
 ## Run
 
@@ -165,13 +190,17 @@ python -m commsim.run configs/round3.yaml --method heading --video out/demo.mp4 
 python -m commsim.shape_data --out data/shape_round3 --rigs 60 --seed 900000 --config configs/round3.yaml      # test sets
 python -m commsim.shape_data --out data/shape_ribbon20 --rigs 60 --seed 900000 --config configs/ribbon20.yaml
 python -m commsim.shape_data --out data/shape_a --rigs 1000                                                    # training
-python -m commsim.outline models/outline.pt data/shape_a --exclude-held --steps 4200
+python -m commsim.shape_data --out data/shape_b --rigs 3000 --seed 400000
+python -m commsim.outline models/outline_held.pt data/shape_a data/shape_b --exclude-held --steps 15000
 
 # cable finder
 python -m commsim.picture_data --out data/pic_round3 --rigs 12 --seed 950000 --config configs/round3.yaml
 python -m commsim.picture_data --out data/pic_ribbon20 --rigs 12 --seed 950000 --config configs/ribbon20.yaml
 python -m commsim.picture_data --out data/pic_a --rigs 900
 python -m commsim.finder models/finder.pt data/pic_a
+
+# full test from pictures
+python -m commsim.pictures_to_twist configs/round3.yaml configs/ribbon20.yaml
 ```
 
 Camera positions, cable type and size, arena and motor are set in `configs/*.yaml`.
@@ -183,6 +212,6 @@ Camera positions, cable type and size, arena and motor are set in `configs/*.yam
 | Cable physics (MuJoCo elastic rod) and animal motion | `physics`, `animal` |
 | Cameras, including wall fisheyes | `render`, `geometry` |
 | Random rigs and training data | `general_data`, `shape_data`, `picture_data` |
-| Cable finder, twist reader | `finder`, `outline` |
+| Cable finder, twist reader, full test | `finder`, `outline`, `pictures_to_twist` |
 | Tracking, turn counting, motor control, closed loop | `tracker`, `estimator`, `run` |
 | Earlier picture-to-twist reader, being replaced | `vision`, `target_data`, `evaluate` |
