@@ -36,14 +36,15 @@ def random_rig(rng):
     mk = "stripe" if rng.random() < .25 else "none"
     mc = [(.85, .08, .08), (.1, .2, .85), (.95, .95, .95), (.9, .8, .1)][rng.integers(4)]
     H, R = u("height"), u("arena_radius"); L = float(np.hypot(R, H)) * u("extra_length")
+    tau = float(np.exp(rng.uniform(np.log(.3), np.log(1.5))))
     st = float(np.exp(rng.uniform(np.log(.4), np.log(8))))           # real cables of one size differ this much or more
     if rng.random() < .5:
         d = u("round_diameter")
-        cable = Cable("round", d, d, L, 1700 * np.pi * d * d / 4 * lg(1.5), 3.8e7 * st, 1.3e7 * st * lg(1.5),
+        cable = Cable("round", d, d, L, settle_time=tau, linear_density= 1700 * np.pi * d * d / 4 * lg(1.5), young=3.8e7 * st, shear=1.3e7 * st * lg(1.5),
                       nodes=76, color=col, marker=mk, marker_color=mc)
     else:
         w, t = u("ribbon_width"), u("ribbon_thickness")
-        cable = Cable("ribbon", w, t, L, 1250 * w * t * lg(1.5), 5e7 * st, 1.7e7 * st * lg(1.5),
+        cable = Cable("ribbon", w, t, L, settle_time=tau, linear_density= 1250 * w * t * lg(1.5), young=5e7 * st, shear=1.7e7 * st * lg(1.5),
                       nodes=76, color=col, marker=mk, marker_color=mc)
     o, a = u("camera_offset"), rng.uniform(0, 2 * np.pi)
     x, y = float(o * np.cos(a)), float(o * np.sin(a)); aim = rng.uniform(0, 1)

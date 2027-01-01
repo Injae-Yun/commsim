@@ -33,6 +33,8 @@ class CableSim:
         self.m.opt.timestep = timestep
         self.d = mujoco.MjData(self.m)
         self._memory()
+        twist = {self.m.joint(k).dofadr[0] for k in [f"cable_twist_{i}" for i in range(n - 2)] + ["cable_twist"]}
+        self.m.dof_damping[[i for i in range(self.m.nv) if i not in twist]] = c.linear_density * self.ds / c.settle_time
         self.j0 = self.m.joint("cable_twist_0").qposadr[0]
         self.j1 = self.m.joint("cable_twist").qposadr[0]
         self.mc = {k: self.m.body(k).mocapid[0] for k in ("top", "end0", "end1", "animal")}

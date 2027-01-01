@@ -14,7 +14,8 @@ class Cable:
     linear_density: float = 0.012   # kg/m
     young: float = 1.006e8            # effective modulus, sets bending stiffness
     shear: float = 3.40e7            # effective modulus, sets torsional stiffness
-    damping: float = 0.02
+    damping: float = 0.1            # internal, resists fast bending
+    settle_time: float = 0.5        # s, swinging speed falls to 1/3 in this time (0.5-1.2 in recordings)
     set_curvature: float = 0.0      # 1/m, bend the cable keeps when laid free (0.1 m radius coil = 10)
     set_twist: float = 0.0          # turns along the whole cable left from earlier use
     set_seed: int = 0               # where the lasting bends are

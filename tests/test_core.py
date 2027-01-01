@@ -154,3 +154,10 @@ def test_wall_fisheye_picture_matches_projection():
 def test_wall_camera_must_be_inside_the_wall():
     from commsim.config import WallCamera
     with pytest.raises(ValueError): Config(wall_cameras=(WallCamera(z=.7),)).validate()
+
+
+def test_cable_stops_swinging_as_fast_as_in_recordings():
+    s = CableSim(Config()); z = s.dim[4]; s.advance(.6, (.2, 0, z), 0, 0); s.advance(.5, (-.1, .2, z), .3, 0); v = []
+    for _ in range(30):
+        P = s.points(); s.advance(.1, s.pos, .3, 0); v.append(np.linalg.norm(s.points() - P, axis=1).mean())
+    assert np.mean(v[-5:]) < .25 * np.mean(v[:5])

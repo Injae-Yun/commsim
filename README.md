@@ -30,6 +30,7 @@ python -m commsim.run configs/round3.yaml --method fusion --video out/demo.mp4
 | linear_density | kg/m | 0.012 | 0.025 |
 | bending_stiffness (EI) | N·m² | 4.0e-4 | 8.3e-5 |
 | torsional_stiffness (GJ) | N·m² | 2.7e-4 | 1.1e-4 |
+| settle_time (swing decay) | s | 0.5 | 0.5 |
 | set_curvature | 1/m | 0 | 0 |
 | set_twist | turns | 0 | 0 |
 
