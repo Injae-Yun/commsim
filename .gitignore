@@ -1,0 +1,14 @@
+# environments and caches
+.venv/
+__pycache__/
+.pytest_cache/
+# local tool state
+.omc/
+# generated: training data, models, results
+data/
+models/
+out/
+# recordings never belong in the repository
+*.mpg
+*.mp4
+*.avi

@@ -1,0 +1,16 @@
+# Lengths in metres. Any key left out keeps its default.
+cable:
+  preset: ribbon20
+  width: 0.020
+  thickness: 0.001
+  length: 1.5
+  linear_density: 0.025         # kg/m
+  bending_stiffness: 8.3e-5     # N m^2 (assumed, not measured)
+  torsional_stiffness: 1.1e-4   # N m^2 (assumed, not measured)
+  set_curvature: 0            # 1/m, bend left from storage; 10 = coil of 0.1 m radius
+  set_twist: 0                # turns left in the cable from earlier use
+  marker: none            # none | stripe
+commutator: {z: 1.40}
+camera: {x: 0.10, y: 0.0, z: 1.40, look_x: 0.10, look_y: 0.0, fov_deg: 0, fps: 30}   # fov 0 = auto
+arena: {radius: 0.40, wall_height: 0.40}
+animal: {kind: rat, jump_rate: 2.0, jump_blackout: 0.4, turn_bias: 0.10, seed: 0}
