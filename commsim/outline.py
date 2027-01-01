@@ -66,27 +66,34 @@ def observe(P, M, rig, cams, noise=1.5, hide=0.0):
     return torch.stack(out, 1), torch.stack(vis, 1)
 
 
-def turn(a, *v):
-    """Rotate world vectors about the vertical axis by angle a (B,)."""
-    c, s = a.cos(), a.sin(); R = torch.stack([torch.stack([c, -s, 0 * c], 1), torch.stack([s, c, 0 * c], 1), torch.stack([0 * c, 0 * c, 0 * c + 1], 1)], 1)
-    return [torch.einsum("bij,b...j->b...i", R, x) for x in v]
+def describe(obs, centre, rig, pos, heading):
+    """Outline relative to the straight line commutator -> animal, as each camera sees it. Twist shows up as a
+    small bulge beside that line, which would be lost in raw viewing directions. Returns features (B, C, N, 5),
+    camera placement (B, C, 9) and heading, both relative to the horizontal direction commutator -> animal."""
+    top = torch.stack([0 * pos[:, 0], 0 * pos[:, 0], rig[:, 4]], 1); a, b = top[:, None] - centre, pos[:, None] - centre
+    da, db = a.norm(dim=2, keepdim=True), b.norm(dim=2, keepdim=True); u = a / da; n = torch.cross(a / da, b / db, dim=2); sn = n.norm(dim=2, keepdim=True); n = n / sn.clamp(min=1e-4); t = torch.cross(n, u, dim=2)
+    full = torch.atan2(sn, (a * b).sum(2, keepdim=True) / (da * db)).clamp(min=.05); q = obs[..., :3]; d = lambda v: (q * v[:, :, None]).sum(3)
+    along = torch.atan2(d(t), d(u)) / full; dist = da + (db - da) * along.clamp(0, 1); side = torch.asin(d(n).clamp(-1, 1)) * dist       # about metres beside the line
+    seen = obs[..., 4]; f = torch.stack([along * seen, side * seen, obs[..., 3] * dist, torch.gradient(along, dim=2)[0] * seen, seen], 3)
+    e = pos[:, :2] / pos[:, :2].norm(dim=1, keepdim=True).clamp(min=1e-4); rot = lambda v: torch.cat([(v[..., :2] * e[:, None]).sum(2, keepdim=True), v[..., 1:2] * e[:, None, :1] - v[..., :1] * e[:, None, 1:], v[..., 2:]], 2)
+    return f, torch.cat([rot(centre), rot(n), da, db, full], 2), heading - torch.atan2(e[:, 1], e[:, 0]) / (2 * np.pi)
 
 
 class OutlineNet(nn.Module):
     def __init__(self, h=384):
         super().__init__(); act, dp = nn.SiLU, lambda: nn.Dropout(.1)
-        self.cond = nn.Sequential(nn.Linear(14, h), act(), nn.Linear(h, h), act())
-        self.cam = nn.Sequential(nn.Linear(N * 5 + 6 + h, 768), act(), dp(), nn.Linear(768, h), act())
+        self.cond = nn.Sequential(nn.Linear(13, h), act(), nn.Linear(h, h), act())
+        self.cam = nn.Sequential(nn.Linear(N * 5 + 9 + h, 768), act(), dp(), nn.Linear(768, h), act())
         self.join = nn.Sequential(nn.Linear(3 * h, 768), act(), dp(), nn.Linear(768, h), act())
         self.rnn = nn.GRU(h + 2, h, batch_first=True); self.head = nn.Sequential(nn.Linear(2 * h, h), act(), dp(), nn.Linear(h, NG))
-        self.register_buffer("scale", SCALE); self.register_buffer("temp", torch.ones(()))
+        self.register_buffer("scale", SCALE); self.register_buffer("mu", torch.zeros(N, 5)); self.register_buffer("sd", torch.ones(N, 5)); self.register_buffer("temp", torch.ones(()))
 
     def encode(self, obs, vis, centre, rig, pos, heading, f):
         """One picture time -> code. heading and f in turns; f is the known fractional part of the twist."""
-        a, p = 2 * np.pi * heading, 2 * np.pi * f
-        c = self.cond(torch.cat([rig * self.scale, pos, a.cos()[:, None], a.sin()[:, None], p.cos()[:, None], p.sin()[:, None]], 1))
-        B, K = vis.shape; g = torch.cat([centre, centre - pos[:, None]], 2)
-        x = self.cam(torch.cat([obs.flatten(2), g, c[:, None].expand(-1, K, -1)], 2)) * vis[..., None]
+        o, place, heading = describe(obs, centre, rig, pos, heading); o = ((o - self.mu) / self.sd).clamp(-6, 6); a, p = 2 * np.pi * heading, 2 * np.pi * f
+        c = self.cond(torch.cat([rig * self.scale, pos[:, :2].norm(dim=1, keepdim=True) * 4, pos[:, 2:], a.cos()[:, None], a.sin()[:, None], p.cos()[:, None], p.sin()[:, None]], 1))
+        B, K = vis.shape
+        x = self.cam(torch.cat([o.flatten(2), place, c[:, None].expand(-1, K, -1)], 2)) * vis[..., None]
         return self.join(torch.cat([x.sum(1), x.amax(1), c], 1))
 
     def combine(self, z, step):
@@ -102,6 +109,11 @@ def mirrored(obs, centre, pos, heading, f):
     s = FLIP.to(obs.device); return torch.cat([obs[..., :3] * s, obs[..., 3:]], -1), centre * s, pos * s, -heading, -f
 
 
+def set_scale(net, D, idx, kind):
+    """Mean and spread of every outline feature, so that small bulges weigh as much as large positions."""
+    q, _, _ = D.clips(idx, kind); o, place, _ = describe(q[0], q[2], q[3], q[4], q[5]); o = o[q[1]]; net.mu.copy_(o.mean(0)); net.sd.copy_(o.std(0) + 1e-3)
+
+
 class Shapes:
     def __init__(self, paths, dev="cuda"):
         z = [np.load(p + ".npz") for p in paths]; g = lambda k: np.concatenate([q[k] for q in z]); self.ep, self.held, t, seg = g("ep"), g("held"), g("t"), g("seg")
@@ -109,14 +121,12 @@ class Shapes:
         self.age = np.arange(len(t)) - np.maximum.accumulate(np.where(new, np.arange(len(t)), 0))       # pictures since the last loss
         k = lambda n: torch.from_numpy(g(n)); self.dev = dev; self.P, self.M, self.rig, self.S = k("P").to(dev), k("M").to(dev), k("rig").to(dev), k("S").to(dev)
 
-    def clips(self, last, kind, gen=None, hide=0.0, noise=1.5, spin=False):
+    def clips(self, last, kind, gen=None, hide=0.0, noise=1.5):
         """Clips ending at pictures `last` -> network inputs for every picture, (B, T) layout."""
         B, d = len(last), self.dev; i = last[:, None] - torch.arange(T - 1, -1, -1, device=d); n = i.reshape(-1); e = lambda v: v.repeat_interleave(T, 0)
         rig = self.rig[last]; cams = camera_set(rig, kind, gen); P, M, pos = self.P[n], self.M[n].float(), self.S[n, :3] + torch.randn(B * T, 3, device=d) * .003
         y = self.S[n, 4]; x = y + torch.randn_like(y) * .008; f = wrap(x); yaw = self.S[n, 3] + torch.randn_like(y) * .008
         obs, vis = observe(P, M, e(rig), [e(v) for v in cams], noise, hide); centre = e(cams[0])
-        if spin:                                        # the direction called x is arbitrary
-            a = e(torch.rand(B, device=d) * 6.2832); dirs, centre, pos = turn(a, obs[..., :3], centre, pos); obs = torch.cat([dirs, obs[..., 3:]], -1); yaw = yaw + a / 6.2832
         return [obs, vis, centre, e(rig), pos, yaw, f], x.view(B, T), y
 
 
@@ -128,12 +138,10 @@ def forward(net, q, x, sym=False):
 
 
 @torch.no_grad()
-def evaluate(net, D, last, kind, hide=0.0, noise=1.5, evidence=False):
+def evaluate(net, D, last, kind, hide=0.0, noise=1.5):
     net.eval(); gen = torch.Generator(D.dev).manual_seed(0); torch.manual_seed(0); L, Fr, Y = [], [], []
     for j in last.split(512):
         q, x, y = D.clips(j, kind, gen, hide, noise); g = forward(net, q, x, True)[:, -1] * net.temp; f = q[-1].view(len(j), T)[:, -1]
-        if evidence:                                    # what the cameras add beyond guessing from the turns
-            g = g - forward(net, [q[0], torch.zeros_like(q[1]), *q[2:]], x, True)[:, -1]
         L.append(at_candidates(g, f).log_softmax(1)); Fr.append(f); Y.append(y.view(len(j), T)[:, -1])
     return [torch.cat(v).cpu().numpy() for v in (L, Fr, Y)]
 
@@ -142,10 +150,10 @@ def train(paths, out, exclude_held=False, steps=12000, batch=256, kind="random",
     D = Shapes(paths, dev); ok = (D.age >= T - 1) & (~D.held if exclude_held else True); val = np.isin(D.ep, np.unique(D.ep)[::12])
     tr, va = (torch.tensor(np.nonzero(ok & m)[0], device=dev) for m in (~val, val)); va = va[:: max(1, len(va) // 4000)]
     print(f"{len(tr)} training clips from {len(np.unique(D.ep[ok & ~val]))} rigs", flush=True)
-    torch.manual_seed(0); net = OutlineNet().to(dev); opt = torch.optim.AdamW(net.parameters(), 1e-3, weight_decay=.03)
+    torch.manual_seed(0); net = OutlineNet().to(dev); set_scale(net, D, tr[:: max(1, len(tr) // 1000)], kind); opt = torch.optim.AdamW(net.parameters(), 1e-3, weight_decay=.03)
     sch = torch.optim.lr_scheduler.OneCycleLR(opt, 1.5e-3, steps, pct_start=.1); G = torch.arange(NG, device=dev); w = torch.linspace(.5, 1.5, T, device=dev); t0 = time.time(); tot = 0.0
     for s in range(1, steps + 1):
-        net.train(); j = tr[torch.randint(len(tr), (batch,), device=dev)]; q, x, y = D.clips(j, kind, None, .5, float(.5 + 2.5 * np.random.rand()), True)
+        net.train(); j = tr[torch.randint(len(tr), (batch,), device=dev)]; q, x, y = D.clips(j, kind, None, .5, float(.5 + 2.5 * np.random.rand()))
         m = (torch.rand(batch, device=dev) < .5); e = m.repeat_interleave(T); o, v, c, r, p, h, f = q; o2, c2, p2, h2, f2 = mirrored(o, c, p, h, f)
         pick = lambda a, b: torch.where(e.view(-1, *[1] * (a.dim() - 1)), a, b); f = pick(f2, f); q = [pick(o2, o), v, pick(c2, c), r, pick(p2, p), pick(h2, h), f]
         y = pick(-y, y); x = torch.where(m[:, None], -x, x); g = forward(net, q, x).reshape(-1, NG).float(); k = ((y - f).round().clamp(-5, 5) + 5).long()
@@ -168,11 +176,10 @@ def report(net, paths, dev="cuda"):
         D = Shapes([p], dev); last = torch.tensor(np.nonzero(D.age >= T - 1)[0], device=dev)
         for kind in ("none", "top", "walls", "all"):
             s = scores(*evaluate(net, D, last, kind)); print(f"{os.path.basename(p):16s} cameras {kind:6s} exact {s['exact']:.3f} within1 {s['within1']:.3f} sign {s['sign_ok']:.3f} | sure {s['sure_share']:.2f} of the time, then right {s['sure_exact']:.3f}", flush=True)
-        s = scores(*evaluate(net, D, last, "all", evidence=True)); print(f"{os.path.basename(p):16s} all, guessing removed: exact {s['exact']:.3f} within1 {s['within1']:.3f} sign {s['sign_ok']:.3f}", flush=True)
         s = scores(*evaluate(net, D, last, "all", .5, 3.0)); print(f"{os.path.basename(p):16s} all, partly hidden, 3 px noise: exact {s['exact']:.3f} sign {s['sign_ok']:.3f}", flush=True)
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("out"); ap.add_argument("data", nargs="*"); ap.add_argument("--steps", type=int, default=12000)
-    ap.add_argument("--exclude-held", action="store_true"); ap.add_argument("--test", nargs="*", default=["data/shape_round3", "data/shape_ribbon20"]); a = ap.parse_args()
-    os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True); net = train(a.data, a.out, a.exclude_held, a.steps) if a.data else load(a.out); report(net, a.test)
+    ap.add_argument("--kind", default="random"); ap.add_argument("--exclude-held", action="store_true"); ap.add_argument("--test", nargs="*", default=["data/shape_round3", "data/shape_ribbon20"]); a = ap.parse_args()
+    os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True); net = train(a.data, a.out, a.exclude_held, a.steps, kind=a.kind) if a.data else load(a.out); report(net, a.test)
