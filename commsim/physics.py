@@ -77,6 +77,7 @@ class CableSim:
 <light pos=".5 .6 2.2" dir="-.2 -.25 -1" diffuse=".45 .45 .45" specular=".1 .1 .1" directional="true"/>
 <geom name="floor" type="cylinder" size="{R+.01} .005" pos="0 0 -.005" rgba="{_rgba(cfg.arena.floor_color)}"/>{walls}
 <camera name="cam" pos="{k.x} {k.y} {k.z}" xyaxes="{ax}" fovy="{cfg.fov():.4f}"/>
+{self._wall_cameras()}
 <body name="top" mocap="true" pos="{s(t1)}"/><body name="end0" mocap="true" pos="{s(e0)}"/>
 <body name="end1" mocap="true" pos="{s(e1)}"/>
 <body name="animal" mocap="true" pos="0 0 {Hh}">
@@ -113,6 +114,16 @@ class CableSim:
     def torque(self):
         """Torque a sensor in the commutator would read, N m. Positive means: turn counter-clockwise to relax."""
         return float(self.d.actuator_force[0])
+
+    def _wall_cameras(self):
+        """Five 90 degree views per wall camera; render.py joins them into one fisheye picture."""
+        from .geometry import FisheyeModel
+        out = ""
+        for i, w in enumerate(self.cfg.wall_cameras):
+            f = FisheyeModel(w, self.cfg.arena); r, u, d = f.R
+            for k, (x, y) in enumerate(((r, u), (-d, u), (d, u), (r, -d), (r, d))):        # front, right, left, up, down
+                out += f'<camera name="wall{i}_{k}" pos="{f.p[0]:.6f} {f.p[1]:.6f} {f.p[2]:.6f}" xyaxes="{" ".join(f"{v:.8f}" for v in (*x, *y))}" fovy="90"/>'
+        return out
 
     def _set_ends(self, pos, yaw_turns):
         x, y, z = pos

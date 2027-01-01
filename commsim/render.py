@@ -1,6 +1,8 @@
 """Top-view camera image. The cable is redrawn smoothly so that twist and markers are visible."""
 import numpy as np
+import cv2
 import mujoco
+from .geometry import FisheyeModel
 from scipy.interpolate import CubicSpline
 
 
@@ -9,11 +11,30 @@ class TopCamera:
         self.sim, self.sub = sim, sub
         k = sim.cfg.camera
         self.r = mujoco.Renderer(sim.m, k.size, k.size, max_geom=6000)
+        self.walls = [self._stitch(FisheyeModel(w, sim.cfg.arena)) for w in sim.cfg.wall_cameras]
         self.opt = mujoco.MjvOption()
         self.opt.flags[mujoco.mjtVisFlag.mjVIS_FLEXSKIN] = False
         self.opt.flags[mujoco.mjtVisFlag.mjVIS_FLEXVERT] = False
         self.opt.flags[mujoco.mjtVisFlag.mjVIS_FLEXEDGE] = False
         self.opt.flags[mujoco.mjtVisFlag.mjVIS_FLEXFACE] = False
+
+    def _stitch(self, f):
+        """Where each fisheye pixel lies in the five stacked square views."""
+        n = int(round(2 * f.size / np.pi)); d, ok = f.rays(); x, y, z = d[..., 0], d[..., 1], d[..., 2]
+        faces = [(x, y, z), (-z, y, x), (z, y, -x), (x, -z, y), (x, z, -y)]; depth = np.stack([q[2] for q in faces]); k = depth.argmax(0)
+        px = lambda c: np.take_along_axis(np.stack([q[c] for q in faces]), k[None], 0)[0] / depth.max(0)
+        u, v = (1 + px(0)) * n / 2 - .5, (1 - px(1)) * n / 2 - .5
+        return mujoco.Renderer(self.sim.m, n, n, max_geom=6000), u.clip(0, n - 1).astype(np.float32), (v.clip(0, n - 1) + k * n).astype(np.float32), ok
+
+    def wall_frames(self):
+        """One fisheye picture per wall camera."""
+        out = []; top = self.r
+        for i, (r, u, v, ok) in enumerate(self.walls):
+            self.r = r; self._scene(f"wall{i}_0"); views = [r.render()]; cam = mujoco.MjvCamera(); cam.type = mujoco.mjtCamera.mjCAMERA_FIXED
+            for k in range(1, 5):                                   # same scene, only the view direction changes
+                cam.fixedcamid = self.sim.m.camera(f"wall{i}_{k}").id; mujoco.mjv_updateCamera(self.sim.m, self.sim.d, cam, r.scene); views.append(r.render())
+            out.append(cv2.remap(np.vstack(views), u, v, cv2.INTER_LINEAR) * ok[..., None].astype(np.uint8))
+        self.r = top; return out
 
     def _geom(self, kind, size, pos, mat, color):
         s = self.r.scene
@@ -25,8 +46,11 @@ class TopCamera:
         s.ngeom += 1
 
     def frame(self):
+        self._scene("cam"); return self.r.render()
+
+    def _scene(self, camera):
         sim, c = self.sim, self.sim.cfg.cable
-        self.r.update_scene(sim.d, "cam", self.opt)
+        self.r.update_scene(sim.d, camera, self.opt)
         P = sim.points(); t, m1 = sim.material_frames()
         s = np.arange(len(P)); sm = s[:-1] + 0.5
         q = np.linspace(0, len(P) - 1, self.sub * (len(P) - 1) + 1)
@@ -54,7 +78,6 @@ class TopCamera:
                 self._geom(E, (r, r, ln[i] / 2), mid[i], R, c.color)
                 if c.marker == "stripe":
                     self._geom(E, (r * .55, r * .55, ln[i] / 2), mid[i] + M[i] * r * .55, R, c.marker_color)
-        return self.r.render()
 
     def project(self, X):
         """World points to pixel coordinates (ideal pinhole)."""
@@ -66,3 +89,4 @@ class TopCamera:
 
     def close(self):
         self.r.close()
+        for w in self.walls: w[0].close()

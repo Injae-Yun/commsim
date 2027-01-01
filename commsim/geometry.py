@@ -29,6 +29,27 @@ class CameraModel:
         return self.p + d * (z - self.p[2]) / d[2]
 
 
+class FisheyeModel:
+    """Wall camera: picture radius is proportional to the angle from the optical axis, 90 degrees at the edge."""
+    def __init__(self, w, arena):
+        a, t = np.radians(w.azimuth_deg), np.radians(w.tilt_deg); R = arena.radius - .001; self.size = w.size
+        self.p = np.array([R * np.cos(a), R * np.sin(a), w.z])
+        fw = np.array([-np.cos(a) * np.cos(t), -np.sin(a) * np.cos(t), np.sin(t)])
+        rt = np.cross(fw, [0, 0, 1.0]); rt /= np.linalg.norm(rt); self.R = np.stack([rt, np.cross(rt, fw), fw])   # right, up, forward
+
+    def project(self, X):
+        """Pixel positions and angle from the optical axis (radians, visible up to pi/2)."""
+        d = (np.asarray(X) - self.p) @ self.R.T; r = np.hypot(d[..., 0], d[..., 1]); th = np.arctan2(r, d[..., 2])
+        k = th / (np.pi / 2) * self.size / 2 / np.maximum(r, 1e-12)
+        return np.stack([self.size / 2 + k * d[..., 0], self.size / 2 - k * d[..., 1]], -1), th
+
+    def rays(self):
+        """Viewing direction (right, up, forward) of every pixel, and which pixels are inside the circle."""
+        v, u = np.mgrid[:self.size, :self.size] + .5; x, y = (u - self.size / 2) / (self.size / 2), (self.size / 2 - v) / (self.size / 2)
+        r = np.hypot(x, y); th = r * np.pi / 2; s = np.sin(th) / np.maximum(r, 1e-9)
+        return np.stack([x * s, y * s, np.cos(th)], -1), r <= 1
+
+
 def line_frame(cam, top, end):
     """Horizontal axes of the canonical view: e along the line as seen from above, l to its left."""
     e = end[:2] - top[:2]; n = np.linalg.norm(e)

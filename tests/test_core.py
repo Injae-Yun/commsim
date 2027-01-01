@@ -138,3 +138,19 @@ def test_ribbon_bends_across_its_thin_side():
 def test_stiffness_is_given_in_physical_units():
     assert abs(load("configs/round3.yaml").cable.bending_stiffness - 4.0e-4) < 1e-9
     assert abs(load("configs/ribbon20.yaml").cable.torsional_stiffness - 1.1e-4) < 1e-9
+
+
+def test_wall_fisheye_picture_matches_projection():
+    from commsim.render import TopCamera
+    from commsim.geometry import FisheyeModel
+    from commsim.config import WallCamera
+    w = WallCamera(azimuth_deg=50, size=900); cfg = Config(cable=replace(Cable(), width=.006, color=(1, 0, 0)), wall_cameras=(w,))
+    s = CableSim(cfg); p = (.15, -.1, s.dim[4]); s.advance(1, p, 1, 0); rc = TopCamera(s); im = rc.wall_frames()[0].astype(int)
+    red = im[..., 0] - im[..., 1:].max(2) > 40; q, th = FisheyeModel(w, cfg.arena).project(s.points()[3:-6]); assert th.max() < np.pi / 2
+    hit = [red[int(v) - 2:int(v) + 3, int(u) - 2:int(u) + 3].any() for u, v in q]; assert np.mean(hit) > .95
+    ys, xs = np.nonzero(red); d = np.min(np.hypot(xs[:, None] - q[None, :, 0], ys[:, None] - q[None, :, 1]), 1); assert np.median(d) < 8
+
+
+def test_wall_camera_must_be_inside_the_wall():
+    from commsim.config import WallCamera
+    with pytest.raises(ValueError): Config(wall_cameras=(WallCamera(z=.7),)).validate()

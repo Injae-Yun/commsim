@@ -51,9 +51,18 @@ class Camera:
 
 
 @dataclass
+class WallCamera:
+    """180 degree fisheye (equidistant) set flush in the arena wall, facing the commutator axis."""
+    azimuth_deg: float = 0.0
+    z: float = 0.48
+    tilt_deg: float = -20.0         # below the horizon is negative
+    size: int = 1280                # square image, pixels across 180 degrees
+
+
+@dataclass
 class Arena:
     radius: float = 0.40
-    wall_height: float = 0.40
+    wall_height: float = 0.50
     floor_color: tuple = (0.82, 0.82, 0.80)
 
 
@@ -81,6 +90,7 @@ class Config:
     arena: Arena = field(default_factory=Arena)
     commutator: Commutator = field(default_factory=Commutator)
     animal: Animal = field(default_factory=Animal)
+    wall_cameras: tuple = ()
 
     def validate(self):
         c = self.cable
@@ -90,6 +100,9 @@ class Config:
             raise ValueError(f"cable.marker must be 'none' or 'stripe', got {c.marker!r}")
         if self.animal.kind not in ("rat", "mouse"):
             raise ValueError(f"animal.kind must be 'rat' or 'mouse', got {self.animal.kind!r}")
+        for w in self.wall_cameras:
+            if not 0 < w.z <= self.arena.wall_height:
+                raise ValueError(f"wall camera height {w.z} m is outside the wall (0 to {self.arena.wall_height} m)")
         reach = math.hypot(self.arena.radius, self.commutator.z)
         if c.length < reach * 1.005:
             raise ValueError(f"cable ({c.length:.2f} m) cannot reach the arena edge; "
@@ -122,7 +135,8 @@ def load(path):
     if ei is not None: cable = replace(cable, young=float(ei) / a)
     if gj is not None: cable = replace(cable, shear=float(gj) / b)
     return Config(cable, Camera(**(raw.get("camera") or {})), Arena(**(raw.get("arena") or {})),
-                  Commutator(**(raw.get("commutator") or {})), Animal(**(raw.get("animal") or {}))).validate()
+                  Commutator(**(raw.get("commutator") or {})), Animal(**(raw.get("animal") or {})),
+                  tuple(WallCamera(**w) for w in raw.get("wall_cameras") or ())).validate()
 
 
 def to_dict(cfg):

@@ -12,5 +12,8 @@ cable:
   marker: none            # none | stripe
 commutator: {z: 1.40}
 camera: {x: 0.10, y: 0.0, z: 1.40, look_x: 0.10, look_y: 0.0, fov_deg: 0, fps: 30}   # fov 0 = auto
-arena: {radius: 0.40, wall_height: 0.40}
+arena: {radius: 0.40, wall_height: 0.50}
+wall_cameras:             # 180 degree fisheyes set into the wall near its top; remove the lines for none
+  - {azimuth_deg: 0, z: 0.48, tilt_deg: -20, size: 1280}
+  - {azimuth_deg: 90, z: 0.48, tilt_deg: -20, size: 1280}
 animal: {kind: rat, jump_rate: 2.0, jump_blackout: 0.4, turn_bias: 0.10, seed: 0}
