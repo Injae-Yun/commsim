@@ -74,9 +74,20 @@ def describe(obs, centre, rig, pos, heading):
     da, db = a.norm(dim=2, keepdim=True), b.norm(dim=2, keepdim=True); u = a / da; n = torch.cross(a / da, b / db, dim=2); sn = n.norm(dim=2, keepdim=True); n = n / sn.clamp(min=1e-4); t = torch.cross(n, u, dim=2)
     full = torch.atan2(sn, (a * b).sum(2, keepdim=True) / (da * db)).clamp(min=.05); q = obs[..., :3]; d = lambda v: (q * v[:, :, None]).sum(3)
     along = torch.atan2(d(t), d(u)) / full; dist = da + (db - da) * along.clamp(0, 1); side = torch.asin(d(n).clamp(-1, 1)) * dist       # about metres beside the line
-    seen = obs[..., 4]; f = torch.stack([along * seen, side * seen, obs[..., 3] * dist, torch.gradient(along, dim=2)[0] * seen, seen], 3)
+    wide = obs[..., 3] * dist * (rig[:, 0] < .5)[:, None, None]          # a round cable looks equally wide at any twist, and measuring 1-2 px is unreliable
+    seen = obs[..., 4]; f = torch.stack([along * seen, side * seen, wide, torch.gradient(along, dim=2)[0] * seen, seen], 3)
     e = pos[:, :2] / pos[:, :2].norm(dim=1, keepdim=True).clamp(min=1e-4); rot = lambda v: torch.cat([(v[..., :2] * e[:, None]).sum(2, keepdim=True), v[..., 1:2] * e[:, None, :1] - v[..., :1] * e[:, None, 1:], v[..., 2:]], 2)
     return f, torch.cat([rot(centre), rot(n), da, db, full], 2), heading - torch.atan2(e[:, 1], e[:, 0]) / (2 * np.pi)
+
+
+def rough(obs, amount):
+    """Errors of a real cable finder: wrong width (partly the same in all pictures of a clip), points shifted along the cable, ends cut off."""
+    B, C = obs.shape[:2]; d = obs.device; n = B // T; r = lambda *s: torch.randn(*s, device=d); a = amount * torch.rand(n, 1, 1, 1, device=d).expand(-1, T, C, -1).reshape(B, C, 1)
+    wave = lambda: F.interpolate(r(B * C, 1, 7), size=N, mode="linear", align_corners=True).view(B, C, N)
+    w = obs[..., 3] * (a * (.25 * wave() + .2 * r(B, C, 1) + .2 * r(n, 1, C, 1).expand(-1, T, -1, -1).reshape(B, C, 1))).exp() + a * .02 * wave().abs()
+    lo, hi = a * .08 * torch.rand(B, C, 1, device=d), 1 - a * .08 * torch.rand(B, C, 1, device=d); x = lo + (hi - lo) * torch.linspace(0, 1, N, device=d); x = (x + a * .012 * wave()).clamp(0, 1) * (N - 1)
+    i = x.long().clamp(0, N - 2); f = (x - i)[..., None]; g = torch.cat([obs[..., :3], w[..., None], obs[..., 4:]], -1); j = i[..., None].expand(-1, -1, -1, 5); o = g.gather(2, j) * (1 - f) + g.gather(2, j + 1) * f
+    return torch.cat([F.normalize(o[..., :3], dim=-1) * (o[..., 4:] > 0), o[..., 3:4], (o[..., 4:] > .5).float()], -1)
 
 
 class OutlineNet(nn.Module):
@@ -120,13 +131,16 @@ class Shapes:
         new = np.ones(len(t), bool); new[1:] = (np.diff(self.ep) != 0) | (np.diff(seg) != 0) | (np.diff(t) != 1)
         self.age = np.arange(len(t)) - np.maximum.accumulate(np.where(new, np.arange(len(t)), 0))       # pictures since the last loss
         k = lambda n: torch.from_numpy(g(n)); self.dev = dev; self.P, self.M, self.rig, self.S = k("P").to(dev), k("M").to(dev), k("rig").to(dev), k("S").to(dev)
+        self.O, self.ok, self.C = (k("O").to(dev), k("ok").to(dev), k("centre").to(dev)) if all("centre" in q for q in z) else (None, None, None)
 
     def clips(self, last, kind, gen=None, hide=0.0, noise=1.5):
         """Clips ending at pictures `last` -> network inputs for every picture, (B, T) layout."""
         B, d = len(last), self.dev; i = last[:, None] - torch.arange(T - 1, -1, -1, device=d); n = i.reshape(-1); e = lambda v: v.repeat_interleave(T, 0)
         rig = self.rig[last]; cams = camera_set(rig, kind, gen); P, M, pos = self.P[n], self.M[n].float(), self.S[n, :3] + torch.randn(B * T, 3, device=d) * .003
+        real = self.O is not None and kind == "random" and noise == 0          # outlines found in pictures, with their cameras
+        if real: cams = (self.C[last], *cams[1:])
         y = self.S[n, 4]; x = y + torch.randn_like(y) * .008; f = wrap(x); yaw = self.S[n, 3] + torch.randn_like(y) * .008
-        obs, vis = observe(P, M, e(rig), [e(v) for v in cams], noise, hide); centre = e(cams[0])
+        obs, vis = (self.O[n], self.ok[n] & e(cams[4])) if real else observe(P, M, e(rig), [e(v) for v in cams], noise, hide); centre = e(cams[0])
         return [obs, vis, centre, e(rig), pos, yaw, f], x.view(B, T), y
 
 
@@ -146,14 +160,20 @@ def evaluate(net, D, last, kind, hide=0.0, noise=1.5):
     return [torch.cat(v).cpu().numpy() for v in (L, Fr, Y)]
 
 
-def train(paths, out, exclude_held=False, steps=12000, batch=256, kind="random", dev="cuda", tests=()):
-    D = Shapes(paths, dev); ok = (D.age >= T - 1) & (~D.held if exclude_held else True); val = np.isin(D.ep, np.unique(D.ep)[::12])
+def train(paths, out, exclude_held=False, steps=12000, batch=256, kind="random", dev="cuda", found=None, start=None):
+    """found: data with outlines from the cable finder, used for half of each batch. start: model to continue from."""
+    D = Shapes(paths, dev); R = Shapes(found, dev) if found else None; ok = (D.age >= T - 1) & (~D.held if exclude_held else True); val = np.isin(D.ep, np.unique(D.ep)[::12])
     tr, va = (torch.tensor(np.nonzero(ok & m)[0], device=dev) for m in (~val, val)); va = va[:: max(1, len(va) // 4000)]
+    fr = torch.tensor(np.nonzero((R.age >= T - 1) & (~R.held if exclude_held else True))[0], device=dev) if R else None
     print(f"{len(tr)} training clips from {len(np.unique(D.ep[ok & ~val]))} rigs", flush=True)
-    torch.manual_seed(0); net = OutlineNet().to(dev); set_scale(net, D, tr[:: max(1, len(tr) // 1000)], kind); opt = torch.optim.AdamW(net.parameters(), 1e-3, weight_decay=.03)
-    sch = torch.optim.lr_scheduler.OneCycleLR(opt, 1.5e-3, steps, pct_start=.1); G = torch.arange(NG, device=dev); w = torch.linspace(.5, 1.5, T, device=dev); t0 = time.time(); tot = 0.0
+    torch.manual_seed(0); net = OutlineNet().to(dev); set_scale(net, D, tr[:: max(1, len(tr) // 1000)], kind)
+    if start: net.load_state_dict(torch.load(start, map_location=dev, weights_only=True)["state"]); net.temp.fill_(1.0)
+    opt = torch.optim.AdamW(net.parameters(), 1e-3, weight_decay=.03)
+    sch = torch.optim.lr_scheduler.OneCycleLR(opt, 5e-4 if start else 1.5e-3, steps, pct_start=.1); G = torch.arange(NG, device=dev); w = torch.linspace(.5, 1.5, T, device=dev); t0 = time.time(); tot = 0.0
     for s in range(1, steps + 1):
-        net.train(); j = tr[torch.randint(len(tr), (batch,), device=dev)]; q, x, y = D.clips(j, kind, None, .5, float(.5 + 2.5 * np.random.rand()))
+        net.train(); j = tr[torch.randint(len(tr), (batch,), device=dev)]; q, x, y = D.clips(j, kind, None, .5, float(.5 + 2.5 * np.random.rand())); q[0] = rough(q[0], 1.0)
+        if R:
+            h = batch // 2; q2, x2, y2 = R.clips(fr[torch.randint(len(fr), (h,), device=dev)], "random", noise=0); q = [torch.cat([a[:(batch - h) * T], b]) for a, b in zip(q, q2)]; x, y = torch.cat([x[:batch - h], x2]), torch.cat([y[:(batch - h) * T], y2])
         m = (torch.rand(batch, device=dev) < .5); e = m.repeat_interleave(T); o, v, c, r, p, h, f = q; o2, c2, p2, h2, f2 = mirrored(o, c, p, h, f)
         pick = lambda a, b: torch.where(e.view(-1, *[1] * (a.dim() - 1)), a, b); f = pick(f2, f); q = [pick(o2, o), v, pick(c2, c), r, pick(p2, p), pick(h2, h), f]
         y = pick(-y, y); x = torch.where(m[:, None], -x, x); g = forward(net, q, x).reshape(-1, NG).float(); k = ((y - f).round().clamp(-5, 5) + 5).long()
@@ -181,5 +201,5 @@ def report(net, paths, dev="cuda"):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("out"); ap.add_argument("data", nargs="*"); ap.add_argument("--steps", type=int, default=12000)
-    ap.add_argument("--kind", default="random"); ap.add_argument("--exclude-held", action="store_true"); ap.add_argument("--test", nargs="*", default=["data/shape_round3", "data/shape_ribbon20"]); a = ap.parse_args()
-    os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True); net = train(a.data, a.out, a.exclude_held, a.steps, kind=a.kind) if a.data else load(a.out); report(net, a.test)
+    ap.add_argument("--kind", default="random"); ap.add_argument("--found", nargs="*"); ap.add_argument("--start"); ap.add_argument("--exclude-held", action="store_true"); ap.add_argument("--test", nargs="*", default=["data/shape_round3", "data/shape_ribbon20"]); a = ap.parse_args()
+    os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True); net = train(a.data, a.out, a.exclude_held, a.steps, kind=a.kind, found=a.found, start=a.start) if a.data else load(a.out); report(net, a.test)

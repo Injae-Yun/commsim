@@ -34,6 +34,17 @@ def label(sim, cam, P, M, fish):
     k = SIZE / cam.size; return np.column_stack([uv * k, np.where(inside, w * k, 0), inside & visible(sim, cam.p, P)]).astype(np.float32)
 
 
+def dressed(rng):
+    """A random rig with two wall cameras."""
+    cfg = random_rig(rng); az = rng.uniform(0, 360); wall = rng.uniform(.3, .55)
+    return replace(cfg, arena=replace(cfg.arena, wall_height=wall), wall_cameras=tuple(WallCamera(az + 90 * i + rng.uniform(-30, 30), float(wall - rng.uniform(.01, .08)), float(rng.uniform(-35, 10))) for i in range(2)))
+
+
+def light(m, rng):
+    m.light_dir[0] = [rng.uniform(-.6, .6), rng.uniform(-.6, .6), -1]; m.light_dir[0] /= np.linalg.norm(m.light_dir[0]); m.light_castshadow[0] = rng.random() < .6
+    wallc = np.clip(rng.uniform(.05, .95) + rng.normal(0, .03, 3), 0, 1); m.geom_rgba[np.isclose(m.geom_rgba[:, :3], .72).all(1), :3] = wallc
+
+
 def episode(a):
     seed, shots, fixed = a
     from .physics import CableSim
@@ -41,18 +52,13 @@ def episode(a):
     from .animal import AnimalMotion
     from .geometry import CameraModel, FisheyeModel
     cv2.setNumThreads(1); rng = np.random.default_rng(seed)
-    if fixed: cfg = replace(fixed, cable=with_memory(fixed.cable, rng))
-    else:
-        cfg = random_rig(rng); az = rng.uniform(0, 360); wall = rng.uniform(.3, .55)
-        cfg = replace(cfg, arena=replace(cfg.arena, wall_height=wall), wall_cameras=tuple(WallCamera(az + 90 * i + rng.uniform(-30, 30), float(wall - rng.uniform(.01, .08)), float(rng.uniform(-35, 10))) for i in range(2)))
+    cfg = replace(fixed, cable=with_memory(fixed.cable, rng)) if fixed else dressed(rng)
     try:
         sim = CableSim(cfg)
     except ValueError:
         return None
     rc = TopCamera(sim); an = AnimalMotion(cfg, rng); cams = [CameraModel(cfg.camera, cfg.fov())] + [FisheyeModel(w, cfg.arena) for w in cfg.wall_cameras]
-    m = sim.m; m.light_dir[0] = [rng.uniform(-.6, .6), rng.uniform(-.6, .6), -1]; m.light_dir[0] /= np.linalg.norm(m.light_dir[0]); m.light_castshadow[0] = rng.random() < .6
-    wallc = np.clip(rng.uniform(.05, .95) + rng.normal(0, .03, 3), 0, 1); m.geom_rgba[np.isclose(m.geom_rgba[:, :3], .72).all(1), :3] = wallc
-    com = 0.0; out = []
+    light(sim.m, rng); com = 0.0; out = []
     for k in range(shots):
         goal = rng.uniform(-4, 4); T = rng.uniform(.8, 1.6)
         for _ in range(int(T * 30)):

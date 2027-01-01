@@ -2,7 +2,7 @@
 
 python -m commsim.pictures_to_twist configs/round3.yaml --finder models/finder.pt --reader models/outline_held.pt
 """
-import argparse, os, time
+import argparse, os
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import replace
 import numpy as np
@@ -16,15 +16,21 @@ from .vision import at_candidates, scores
 
 
 def film(a):
-    """One rig: the same states as shape_data, plus the pictures of the top and both wall cameras."""
+    """One rig: the same states as shape_data, plus the pictures of the top and both wall cameras. cfg None: a random rig."""
     cfg, seed, seconds = a
-    from .general_data import with_memory
+    from .general_data import with_memory, held_out
+    from .geometry import CameraModel, FisheyeModel
+    from .picture_data import dressed, light
     from .physics import CableSim
     from .render import TopCamera
-    cv2.setNumThreads(1); rng = np.random.default_rng(seed); cfg = replace(cfg, cable=with_memory(cfg.cable, rng), animal=replace(cfg.animal, jump_rate=4.0)); sim = CableSim(cfg); rc = TopCamera(sim); out = []
+    cv2.setNumThreads(1); rng = np.random.default_rng(seed); free = cfg is None; cfg = dressed(rng) if free else replace(cfg, cable=with_memory(cfg.cable, rng)); cfg = replace(cfg, animal=replace(cfg.animal, jump_rate=4.0)); out = []
+    try: sim = CableSim(cfg)
+    except ValueError: return seed, None, [], None, False
+    rc = TopCamera(sim); rows = [camera_row(CameraModel(cfg.camera, cfg.fov()), False)] + [camera_row(FisheyeModel(w, cfg.arena), True) for w in cfg.wall_cameras[:2]]
+    if free: light(sim.m, rng)
     for v in shapes(sim, cfg, rng, seconds):
         if v: out.append((*v, [cv2.imencode(".jpg", cv2.resize(im, (SIZE, SIZE), interpolation=cv2.INTER_AREA)[..., ::-1], [1, 92])[1] for im in (rc.frame(), *rc.wall_frames())]))
-    rc.close(); return seed, rig_vector(cfg), out
+    rc.close(); return seed, rig_vector(cfg), out, np.array(rows), held_out(cfg.cable)
 
 
 def directions(p, row):
@@ -48,22 +54,27 @@ def measured(o, row, end, half):
 
 
 @torch.no_grad()
-def run(cfg, finder, reader, rigs=24, seconds=18, workers=6, dev="cuda", seed0=970000, spoiled=False, keep="data/_film"):
-    from . import finder as fm, outline as ol
-    from .geometry import CameraModel, FisheyeModel
-    t0 = time.time()
+def collect(cfg, finder, rigs, out, seconds=18, workers=6, dev="cuda", seed0=970000, spoiled=0.0):
+    """Films rigs, finds the cable in every picture, and stores shapes and found outlines in out.npz. spoiled: share of bad pictures."""
+    from . import finder as fm
     with ProcessPoolExecutor(workers) as ex: V = [r for r in ex.map(film, [(cfg, seed0 + i, seconds) for i in range(rigs)]) if r[2]]
-    c = lambda j: np.concatenate([np.array([s[j] for s in r[2]]) for r in V]); n = [len(r[2]) for r in V]; jpg = [s[5] for r in V for s in r[2]]
-    np.savez(keep + ".npz", ep=np.repeat([r[0] for r in V], n), held=np.zeros(sum(n), bool), rig=np.repeat(np.array([r[1] for r in V]), n, 0), P=c(0), M=c(1), S=c(2), t=c(3), seg=c(4))
-    D = Shapes([keep], dev); os.remove(keep + ".npz"); net, rd = fm.load(finder), ol.load(reader); rows = [camera_row(CameraModel(cfg.camera, cfg.fov()), False)] + [camera_row(FisheyeModel(w, cfg.arena), True) for w in cfg.wall_cameras[:2]]; top = np.array([0, 0, cfg.commutator.z]); half = [float(ol.camera_set(D.rig[:1], "all")[2][0, 0]), 1.5707, 1.5707]
-    O = np.zeros((len(jpg), 3, N, 5), np.float32); ok = np.zeros((len(jpg), 3), bool); torch.manual_seed(0); ends = D.S[:, :3].cpu().numpy() + np.random.default_rng(0).normal(0, .005, (len(jpg), 3))
-    def prepare(k): i, j = divmod(k, 3); a, seen = project(rows[j], top); return cv2.imdecode(jpg[i][j], 1)[..., ::-1].copy(), hints(reachable(rows[j], top, ends[i], cfg.cable.length), a if seen else None, project(rows[j], ends[i])[0])
+    c = lambda j: np.concatenate([np.array([s[j] for s in r[2]]) for r in V]); n = [len(r[2]) for r in V]; jpg = [s[5] for r in V for s in r[2]]; each = lambda k: np.repeat(np.array([r[k] for r in V]), n, 0)
+    rows, rig, S = each(3), each(1), c(2); net = fm.load(finder); O = np.zeros((len(jpg), 3, N, 5), np.float32); ok = np.zeros((len(jpg), 3), bool); torch.manual_seed(0); rng = np.random.default_rng(0); ends = S[:, :3] + rng.normal(0, .005, (len(jpg), 3))
+    def prepare(k): i, j = divmod(k, 3); w = rows[i, j]; top = np.array([0, 0, rig[i, 4]]); a, seen = project(w, top); return cv2.imdecode(jpg[i][j], 1)[..., ::-1].copy(), hints(reachable(w, top, ends[i], rig[i, 3]), a if seen else None, project(w, ends[i])[0])
+    def read(a): i, j = divmod(a[0], 3); w = rows[i, j]; return measured(a[1], w, ends[i], np.arctan(SIZE / 2 / w[12]) if w[12] > 0 else 1.5707)
     with ThreadPoolExecutor(8) as ex:
         for i in range(0, 3 * len(jpg), 24):
-            k = range(i, min(i + 24, 3 * len(jpg))); x, h = fm.to_input(list(ex.map(prepare, k)), dev); x = fm.spoil(x) if spoiled else x
+            k = range(i, min(i + 24, 3 * len(jpg))); x, h = fm.to_input(list(ex.map(prepare, k)), dev); x = fm.spoil(x) if rng.random() < spoiled else x
             with torch.autocast(dev): o = net(x, h)
-            for q, r in zip(k, ex.map(lambda a: measured(a[1], rows[a[0] % 3], ends[a[0] // 3], half[a[0] % 3]), zip(k, o.float().cpu()))): O[q // 3, q % 3], ok[q // 3, q % 3] = r
-    O, ok = torch.from_numpy(O).to(dev), torch.from_numpy(ok).to(dev)
+            for q, r in zip(k, ex.map(read, zip(k, o.float().cpu()))): O[q // 3, q % 3], ok[q // 3, q % 3] = r
+    np.savez(out + ".npz", ep=each(0), held=each(4), rig=rig, P=c(0), M=c(1), S=S, t=c(3), seg=c(4), O=O, ok=ok, centre=rows[:, :, :3].astype(np.float32)); print(f"{out}: {len(V)} rigs, {len(jpg)} moments, cable found in {ok.mean():.2f} of pictures", flush=True)
+
+
+@torch.no_grad()
+def judge(path, reader, dev="cuda"):
+    """Compares reading from found outlines, from ideal outlines, and without cameras (rig with the default camera places)."""
+    from . import outline as ol
+    D = Shapes([path], dev); O, ok, rd, res = D.O, D.ok, ol.load(reader), {}
     last = torch.tensor(np.nonzero(D.age >= T - 1)[0], device=dev); res = {}
     for name, kind, real in (("no cameras", "none", 0), ("ideal, walls", "walls", 0), ("ideal, all", "all", 0), ("pictures, top", "top", 1), ("pictures, walls", "walls", 1), ("pictures, all", "all", 1)):
         L, Fr, Y = [], [], []; torch.manual_seed(0); gen = torch.Generator(dev).manual_seed(0)
@@ -72,12 +83,17 @@ def run(cfg, finder, reader, rigs=24, seconds=18, workers=6, dev="cuda", seed0=9
             if real: q[0] = O[m]; q[1] = ok[m] & torch.tensor([kind != "walls", kind != "top", kind != "top"], device=dev)
             g = forward(rd, q, x, True)[:, -1] * rd.temp; f = q[-1].view(len(j), T)[:, -1]; L.append(at_candidates(g, f).log_softmax(1)); Fr.append(f); Y.append(y.view(len(j), T)[:, -1])
         res[name] = scores(*[torch.cat(v).cpu().numpy() for v in (L, Fr, Y)])
-    print(f"{cfg.cable.section}{' spoiled' if spoiled else ''}: {len(last)} clips, {len(V)} rigs, cable found in {ok.float().mean().item():.2f} of pictures, {time.time()-t0:.0f}s")
+    print(f"{os.path.basename(path)}: {len(last)} clips, {len(np.unique(D.ep))} rigs")
     for k, s in res.items(): print(f"  {k:16s} exact {s['exact']:.3f} within1 {s['within1']:.3f} sign {s['sign_ok']:.3f} | sure {s['sure_share']:.2f}, then right {s['sure_exact']:.3f}", flush=True)
     return res
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(); ap.add_argument("config", nargs="+"); ap.add_argument("--finder", default="models/finder.pt"); ap.add_argument("--reader", default="models/outline_held.pt"); ap.add_argument("--rigs", type=int, default=24); ap.add_argument("--spoiled", action="store_true"); a = ap.parse_args()
+    ap = argparse.ArgumentParser(); ap.add_argument("config", nargs="*", help="none: random rigs, stored for training"); ap.add_argument("--finder", default="models/finder2.pt"); ap.add_argument("--reader", default="models/outline_held.pt"); ap.add_argument("--rigs", type=int, default=24)
+    ap.add_argument("--out", default="data/film_a"); ap.add_argument("--workers", type=int, default=6); ap.add_argument("--seed", type=int, default=1100000); ap.add_argument("--spoiled", action="store_true"); a = ap.parse_args()
     from .config import load
-    for c in a.config: run(load(c), a.finder, a.reader, a.rigs, spoiled=a.spoiled)
+    for c in a.config:
+        out = f"data/film_{os.path.splitext(os.path.basename(c))[0]}{'_spoiled' if a.spoiled else ''}"
+        if not os.path.exists(out + ".npz"): collect(load(c), a.finder, a.rigs, out, workers=a.workers, spoiled=float(a.spoiled))
+        judge(out, a.reader)
+    if not a.config: collect(None, a.finder, a.rigs, a.out, workers=a.workers, seed0=a.seed, spoiled=.5)
