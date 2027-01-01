@@ -139,10 +139,19 @@ def scores(lp, f, y):
     return {k: round(float(v), 3) for k, v in q.items()}
 
 
+class Pictures:
+    """Reads only the rows asked for. A memory map would slowly pull the whole file (tens of GB) into RAM."""
+    def __init__(self, path):
+        m = np.load(path, mmap_mode="r"); self.path, self.at, self.shape, self.dtype = path, m.offset, m.shape[1:], m.dtype; self.n = int(np.prod(self.shape))
+
+    def read(self, row, count):
+        return np.fromfile(self.path, self.dtype, count * self.n, offset=self.at + row * self.n * self.dtype.itemsize).reshape(count, *self.shape)
+
+
 class Clips:
     """Pictures on disk, cut into runs of up to T consecutive pictures without a tracking loss."""
     def __init__(self, paths, seed=0):
-        self.W = [np.load(p + "_w.npy", mmap_mode="r") for p in paths]; self.N = [np.load(p + "_n.npy", mmap_mode="r") for p in paths]
+        self.W = [Pictures(p + "_w.npy") for p in paths]; self.N = [Pictures(p + "_n.npy") for p in paths]
         z = [np.load(p + "_y.npz") for p in paths]; g = lambda k: np.concatenate([q[k] for q in z])
         self.y, self.ep, self.held, self.t, self.seg = g("y"), g("ep"), g("held"), g("t"), g("seg")
         self.file = np.repeat(np.arange(len(z)), [len(q["y"]) for q in z]); self.row = np.concatenate([np.arange(len(q["y"])) for q in z])
@@ -166,7 +175,7 @@ class Clips:
     def get(self, clips):
         """Pictures of several clips, concatenated, with their clip number and position."""
         i = np.concatenate([np.arange(s, s + n) for s, n in clips]); cl = np.repeat(np.arange(len(clips)), clips[:, 1])
-        load = lambda A: np.concatenate([A[self.file[s]][self.row[s]:self.row[s] + n] for s, n in clips])
+        load = lambda A: np.concatenate([A[self.file[s]].read(self.row[s], n) for s, n in clips])
         return load(self.W), load(self.N), i, cl, i - np.repeat(clips[:, 0], clips[:, 1])
 
 
@@ -192,6 +201,7 @@ def train(paths, out, exclude_held=False, epochs=8, single=False, dev="cuda", lo
     opt = torch.optim.AdamW(net.parameters(), 1e-3, weight_decay=2e-2); nb = len(batches(D, D.cut(ok & ~val)))
     sch = torch.optim.lr_scheduler.OneCycleLR(opt, 2e-3, int(epochs * nb * 1.1) + 50, pct_start=.15); sc = torch.amp.GradScaler(dev); t0 = time.time()
     log(f"{(ok & ~val).sum()} training pictures, {len(np.unique(D.ep[ok & ~val]))} rigs, {nb} batches/epoch", flush=True); G = torch.arange(NG, device=dev); to = lambda a: torch.from_numpy(a).to(dev)
+    save = lambda: torch.save({"state": net.state_dict(), "names": NAMES, "kind": "clip", "single": single}, out)
     with ThreadPoolExecutor(6) as ex:
         for e in range(epochs):
             net.train(); cl = D.cut(ok & ~val, int(rng.integers(T))); rng.shuffle(cl); todo = batches(D, cl); q = []; tot = cnt = 0
@@ -208,9 +218,9 @@ def train(paths, out, exclude_held=False, epochs=8, single=False, dev="cuda", lo
                 loss = .5 * F.cross_entropy(at_candidates(o, f), y) + .5 * F.cross_entropy(o, soft / soft.sum(1, keepdim=True))
                 opt.zero_grad(); sc.scale(loss).backward(); sc.unscale_(opt); nn.utils.clip_grad_norm_(net.parameters(), 1.0)
                 sc.step(opt); sc.update(); sch.step(); tot += loss.item(); cnt += 1
-            r = TwistReader(net, dev, single); g, j = r.batch(D, va[::3]); log(f"  epoch {e+1}/{epochs} loss {tot/cnt:.3f} {time.time()-t0:.0f}s val {scores(read(g, D.f[j]), D.f[j], D.y[j])}", flush=True)
+            save(); r = TwistReader(net, dev, single); g, j = r.batch(D, va[::3]); log(f"  epoch {e+1}/{epochs} loss {tot/cnt:.3f} {time.time()-t0:.0f}s val {scores(read(g, D.f[j]), D.f[j], D.y[j])}", flush=True)
     r = TwistReader(net, dev, single); g, j = r.batch(D, va, bad=True); net.temp.fill_(fit_temperature(g, D.f[j], D.k[j])); log(f"temperature {net.temp.item():.2f}", flush=True)
-    torch.save({"state": net.state_dict(), "names": NAMES, "kind": "clip", "single": single}, out); return net
+    save(); return net
 
 
 def read(g, f):
