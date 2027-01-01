@@ -7,7 +7,7 @@ cable:
   linear_density: 0.025         # kg/m
   bending_stiffness: 8.3e-5     # N m^2 (assumed, not measured)
   torsional_stiffness: 1.1e-4   # N m^2 (assumed, not measured)
-  settle_time: 0.5            # s, how fast swinging dies out (0.5-1.2 measured in recordings)
+  settle_time: 0.5            # s, decay time of free motion under drag; weakly constrained by recordings, see README
   set_curvature: 0            # 1/m, bend left from storage; 10 = coil of 0.1 m radius
   set_twist: 0                # turns left in the cable from earlier use
   marker: none            # none | stripe
