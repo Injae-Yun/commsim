@@ -185,3 +185,11 @@ def test_outline_directions_agree_with_the_rendering_cameras(tmp_path):
     D = shapes(str(tmp_path / "s")); rig = D.rig[:1].clone(); rig[:, 5] = .4; P = D.P[:1]; cams = camera_set(rig, "walls"); o, v = observe(P, D.M[:1].float(), rig, cams, noise=0)
     f = FisheyeModel(WallCamera(azimuth_deg=90), Arena()); d = P[0].numpy() - f.p; d /= np.linalg.norm(d, axis=1, keepdims=True)
     assert np.allclose(o[0, 2, [0, -1], :3].numpy(), d[[0, -1]], atol=5e-3)
+
+
+def test_cable_finder_labels_give_back_the_outline_even_with_a_loop():
+    from commsim.finder import target, outline, truth
+    t = np.linspace(0, 1, 76); a = 2 * np.pi * 1.3 * t                          # a curve that crosses itself
+    nd = np.column_stack([100 + 400 * t + 90 * np.sin(a), 300 - 90 * np.cos(a), np.full(76, 5.0), np.ones(76)])
+    m = torch.from_numpy(np.stack(target(nd))); r = outline(torch.stack([(m[0] - .5) * 20, m[1], m[2].clamp(min=.2).log()])).numpy(); g = truth(nd)
+    assert (r[:, 3] > 0).all() and np.median(np.linalg.norm(r[:, :2] - g[:, :2], axis=1)) < 1 and np.median(abs(r[:, 2] - 5)) < .5
