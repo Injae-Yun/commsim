@@ -189,7 +189,7 @@ def forward(net, w, n, c, x, cl, pos, single=False):
     return net.combine(q, s)[cl, pos]
 
 
-def batches(D, clips, n=192):
+def batches(D, clips, n=128):
     """Groups of clips holding about n pictures."""
     c = np.cumsum(clips[:, 1]); return np.split(clips, np.nonzero(np.diff(c // n))[0] + 1)
 
@@ -252,7 +252,7 @@ class TwistReader:
     def batch(self, D, clips, bad=False, seed=0):
         """Log-densities and picture indices for stored clips. bad: with the camera faults of `degrade`."""
         out, idx = [], []; to = lambda a: torch.from_numpy(a).to(self.dev); torch.manual_seed(seed)
-        for B in batches(D, clips, 384):
+        for B in batches(D, clips, 192):
             w, n, i, b, p = D.get(B); w, n, c, b, p = to_t(w, self.dev), to_t(n, self.dev), to(D.c[i]).clone(), to(b), to(p); c[:, STIFF] = 0
             if bad: w, n = degrade(w, n, b)
             x = to(D.x[i].astype(np.float32)); w2, n2, c2 = mirror(w, n, c, self.sg)
