@@ -9,8 +9,8 @@ torque sensor, and trains the estimator in a physics simulation where the true t
 *Simulated top camera and two fisheye cameras set into the arena wall. Green dots: true cable position, used as training labels.*
 
 **Status: work in progress, simulation only.** Nothing here has been tested on hardware or on real video with known
-twist. Simulated wall camera pictures can be turned into a twist estimate, but the cable finder does not yet work on real
-recordings, and the estimate is not yet connected to the motor controller.
+twist. Simulated camera pictures (top + two wall fisheyes) are now connected end-to-end to the motor controller in
+closed-loop simulation, but the cable finder does not yet work reliably on real recordings.
 
 ## Why not a torque sensor?
 
@@ -49,16 +49,29 @@ Both networks were tested on two cables whose sizes were **excluded when trainin
 
 ### From pictures
 
-Two wall cameras, 24 rigs per cable. The cable finder's training did include similar cable sizes.
+Top + two wall cameras (`finder2` + 1D Conv `outline4_ft`, 24 rigs per cable). The cable finder's training did include similar cable sizes.
 
 | | Round: exact turn | Round: within 1 | Round: direction | Ribbon: exact turn | Ribbon: direction |
 |---|---|---|---|---|---|
-| No cameras (control) | 17% | 40% | 62% | 19% | 63% |
-| **Pictures** | **43%** | **81%** | **92%** | **82%** | **89%** |
-| Pictures with poor exposure, blur, noise | 41% | 79% | 93% | 79% | 88% |
-| Ideal outlines (upper limit) | 68% | 91% | 99% | 98% | 98% |
+| No cameras (control) | 21% | 39% | 63% | 19% | 58% |
+| **Pictures (top + two wall)** | **75%** | **94%** | **99%** | **93%** | **97%** |
+| Pictures with poor exposure, blur, noise | 73% | 93% | 99% | 94% | 98% |
+| Ideal outlines (upper limit) | 82% | 98% | 99% | 99% | 100% |
 
-The gap to the last row is what better cable detection could still gain.
+The gap to the last row is what better cable detection could still gain. When the reader was over 90% confident on
+pictures, it was right 98% of the time on the round cable (35% of clips) and 100% on the ribbon (59% of clips).
+
+### Closed-loop control (simulation)
+
+60 s episodes with jumps (tracking losses), unknown initial twist (0 to ±3 turns) and random lasting bends/leftover twist
+(`--memory`), comparing heading-only turn counting against `finder2` + `outline4_ft` driving the motor (`run.py`):
+
+| Cable | Method | Mean \|twist\| (turns) | 95th pct | Time > 1 turn | Estimate within 0.5 t |
+|---|---|---:|---:|---:|---:|
+| Round (8 seeds) | Heading only | 1.90 | 2.71 | 60% | 15% |
+| **Round (8 seeds)** | **Pictures + filter** | **0.56** | **1.45** | **20%** | **72%** |
+| Ribbon (4 seeds) | Heading only | 1.91 | 2.71 | 62% | 15% |
+| **Ribbon (4 seeds)** | **Pictures + filter** | **0.39** | **1.35** | **11%** | **89%** |
 
 ### From ideal outlines, by camera
 
@@ -80,9 +93,9 @@ Twist reader trained on 2,648 rigs and tested on 60 rigs per cable, with 1.5 px 
 
 - **Real recordings.** On the top-view recordings described below, the finder marked parts of the cable on the floor but also
   marked equipment and furniture outside the arena. Its output there is not usable. It was trained only on simulated rooms.
-- **Top camera pictures.** The finder puts points off the cable too often from above, so the picture test uses wall cameras only.
-- **Knowing when it is unsure.** When the reader was over 90% confident on pictures of the round cable, it was right 89% of
-  the time, but it was that confident in only 7% of cases.
+- **Heavily bent round cables in closed loop.** When a round cable has both strong lasting bends and leftover twist, the
+  Bayesian filter (`TwistFilter`) can temporarily lock onto an adjacent integer turn with high confidence. Increasing the
+  filter time constant `tau` reduces this.
 
 ## Where the numbers come from
 

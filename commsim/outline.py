@@ -75,7 +75,7 @@ def describe(obs, centre, rig, pos, heading):
     full = torch.atan2(sn, (a * b).sum(2, keepdim=True) / (da * db)).clamp(min=.05); q = obs[..., :3]; d = lambda v: (q * v[:, :, None]).sum(3)
     along = torch.atan2(d(t), d(u)) / full; dist = da + (db - da) * along.clamp(0, 1); side = torch.asin(d(n).clamp(-1, 1)) * dist       # about metres beside the line
     wide = obs[..., 3] * dist * (rig[:, 0] < .5)[:, None, None]          # a round cable looks equally wide at any twist, and measuring 1-2 px is unreliable
-    seen = obs[..., 4]; f = torch.stack([along * seen, side * seen, wide, torch.gradient(along, dim=2)[0] * seen, seen], 3)
+    seen = obs[..., 4]; f = torch.stack([along * seen, side * seen, wide * seen, torch.gradient(along, dim=2)[0] * seen, seen], 3)
     e = pos[:, :2] / pos[:, :2].norm(dim=1, keepdim=True).clamp(min=1e-4); rot = lambda v: torch.cat([(v[..., :2] * e[:, None]).sum(2, keepdim=True), v[..., 1:2] * e[:, None, :1] - v[..., :1] * e[:, None, 1:], v[..., 2:]], 2)
     return f, torch.cat([rot(centre), rot(n), da, db, full], 2), heading - torch.atan2(e[:, 1], e[:, 0]) / (2 * np.pi)
 
@@ -91,10 +91,21 @@ def rough(obs, amount):
 
 
 class OutlineNet(nn.Module):
-    def __init__(self, h=384):
-        super().__init__(); act, dp = nn.SiLU, lambda: nn.Dropout(.1)
+    def __init__(self, h=384, arch="mlp"):
+        super().__init__(); act, dp = nn.SiLU, lambda: nn.Dropout(.1); self.arch = arch
         self.cond = nn.Sequential(nn.Linear(13, h), act(), nn.Linear(h, h), act())
-        self.cam = nn.Sequential(nn.Linear(N * 5 + 9 + h, 768), act(), dp(), nn.Linear(768, h), act())
+        if arch == "conv":
+            self.curve = nn.Sequential(
+                nn.Conv1d(5, 64, 5, padding=2), act(),
+                nn.Conv1d(64, 128, 5, padding=2, stride=2), act(),
+                nn.Conv1d(128, 128, 3, padding=1), act(),
+                nn.Conv1d(128, 128, 3, padding=1, stride=2), act(),
+                nn.Conv1d(128, 128, 3, padding=1), act(),
+            )
+            cam_in = 128 * 6 + 9 + h
+        else:
+            cam_in = N * 5 + 9 + h
+        self.cam = nn.Sequential(nn.Linear(cam_in, 768), act(), dp(), nn.Linear(768, h), act())
         self.join = nn.Sequential(nn.Linear(3 * h, 768), act(), dp(), nn.Linear(768, h), act())
         self.rnn = nn.GRU(h + 2, h, batch_first=True); self.head = nn.Sequential(nn.Linear(2 * h, h), act(), dp(), nn.Linear(h, NG))
         self.register_buffer("scale", SCALE); self.register_buffer("mu", torch.zeros(N, 5)); self.register_buffer("sd", torch.ones(N, 5)); self.register_buffer("temp", torch.ones(()))
@@ -104,7 +115,12 @@ class OutlineNet(nn.Module):
         o, place, heading = describe(obs, centre, rig, pos, heading); o = ((o - self.mu) / self.sd).clamp(-6, 6); a, p = 2 * np.pi * heading, 2 * np.pi * f
         c = self.cond(torch.cat([rig * self.scale, pos[:, :2].norm(dim=1, keepdim=True) * 4, pos[:, 2:], a.cos()[:, None], a.sin()[:, None], p.cos()[:, None], p.sin()[:, None]], 1))
         B, K = vis.shape
-        x = self.cam(torch.cat([o.flatten(2), place, c[:, None].expand(-1, K, -1)], 2)) * vis[..., None]
+        if self.arch == "conv":
+            u = self.curve(o.reshape(B * K, N, 5).transpose(1, 2))
+            feat = torch.cat([u.mean(2), u.amax(2), F.adaptive_avg_pool1d(u, 4).flatten(1)], 1).view(B, K, -1)
+        else:
+            feat = o.flatten(2)
+        x = self.cam(torch.cat([feat, place, c[:, None].expand(-1, K, -1)], 2)) * vis[..., None]
         return self.join(torch.cat([x.sum(1), x.amax(1), c], 1))
 
     def combine(self, z, step):
@@ -160,20 +176,26 @@ def evaluate(net, D, last, kind, hide=0.0, noise=1.5):
     return [torch.cat(v).cpu().numpy() for v in (L, Fr, Y)]
 
 
-def train(paths, out, exclude_held=False, steps=12000, batch=256, kind="random", dev="cuda", found=None, start=None):
-    """found: data with outlines from the cable finder, used for half of each batch. start: model to continue from."""
+def train(paths, out, exclude_held=False, steps=12000, batch=256, kind="random", dev="cuda", found=None, start=None, arch="mlp"):
+    """found: data with outlines from the cable finder, used for a quarter of each batch. start: model to continue from."""
     D = Shapes(paths, dev); R = Shapes(found, dev) if found else None; ok = (D.age >= T - 1) & (~D.held if exclude_held else True); val = np.isin(D.ep, np.unique(D.ep)[::12])
     tr, va = (torch.tensor(np.nonzero(ok & m)[0], device=dev) for m in (~val, val)); va = va[:: max(1, len(va) // 4000)]
-    fr = torch.tensor(np.nonzero((R.age >= T - 1) & (~R.held if exclude_held else True))[0], device=dev) if R else None
+    if R:
+        fok = (R.age >= T - 1) & (~R.held if exclude_held else True); fval = np.isin(R.ep, np.unique(R.ep)[::8])
+        fr, fva = (torch.tensor(np.nonzero(fok & m)[0], device=dev) for m in (~fval, fval))
+    else:
+        fr = fva = None
     print(f"{len(tr)} training clips from {len(np.unique(D.ep[ok & ~val]))} rigs", flush=True)
-    torch.manual_seed(0); net = OutlineNet().to(dev); set_scale(net, D, tr[:: max(1, len(tr) // 1000)], kind)
-    if start: net.load_state_dict(torch.load(start, map_location=dev, weights_only=True)["state"]); net.temp.fill_(1.0)
+    if start:
+        z0 = torch.load(start, map_location=dev, weights_only=True); arch = z0.get("arch", arch)
+    torch.manual_seed(0); net = OutlineNet(arch=arch).to(dev); set_scale(net, D, tr[:: max(1, len(tr) // 1000)], kind)
+    if start: net.load_state_dict(z0["state"]); net.temp.fill_(1.0)
     opt = torch.optim.AdamW(net.parameters(), 1e-3, weight_decay=.03)
-    sch = torch.optim.lr_scheduler.OneCycleLR(opt, 5e-4 if start else 1.5e-3, steps, pct_start=.1); G = torch.arange(NG, device=dev); w = torch.linspace(.5, 1.5, T, device=dev); t0 = time.time(); tot = 0.0
+    sch = torch.optim.lr_scheduler.OneCycleLR(opt, 3e-4 if start else 1.5e-3, steps, pct_start=.1); G = torch.arange(NG, device=dev); w = torch.linspace(.5, 1.5, T, device=dev); t0 = time.time(); tot = 0.0
     for s in range(1, steps + 1):
         net.train(); j = tr[torch.randint(len(tr), (batch,), device=dev)]; q, x, y = D.clips(j, kind, None, .5, float(.5 + 2.5 * np.random.rand())); q[0] = rough(q[0], 1.0)
         if R:
-            h = batch // 2; q2, x2, y2 = R.clips(fr[torch.randint(len(fr), (h,), device=dev)], "random", noise=0); q = [torch.cat([a[:(batch - h) * T], b]) for a, b in zip(q, q2)]; x, y = torch.cat([x[:batch - h], x2]), torch.cat([y[:(batch - h) * T], y2])
+            h = batch // 4; q2, x2, y2 = R.clips(fr[torch.randint(len(fr), (h,), device=dev)], "random", noise=0); q = [torch.cat([a[:(batch - h) * T], b]) for a, b in zip(q, q2)]; x, y = torch.cat([x[:batch - h], x2]), torch.cat([y[:(batch - h) * T], y2])
         m = (torch.rand(batch, device=dev) < .5); e = m.repeat_interleave(T); o, v, c, r, p, h, f = q; o2, c2, p2, h2, f2 = mirrored(o, c, p, h, f)
         pick = lambda a, b: torch.where(e.view(-1, *[1] * (a.dim() - 1)), a, b); f = pick(f2, f); q = [pick(o2, o), v, pick(c2, c), r, pick(p2, p), pick(h2, h), f]
         y = pick(-y, y); x = torch.where(m[:, None], -x, x); g = forward(net, q, x).reshape(-1, NG).float(); k = ((y - f).round().clamp(-5, 5) + 5).long()
@@ -181,14 +203,19 @@ def train(paths, out, exclude_held=False, steps=12000, batch=256, kind="random",
         l = .5 * F.cross_entropy(at_candidates(g, f), k, reduction="none") + .5 * F.cross_entropy(g, soft / soft.sum(1, keepdim=True), reduction="none"); loss = (l.view(batch, T) * w).mean()
         opt.zero_grad(); loss.backward(); nn.utils.clip_grad_norm_(net.parameters(), 1.0); opt.step(); sch.step(); tot += loss.item()
         if s % (steps // 6) == 0:
-            r = {k: scores(*evaluate(net, D, va, k)) for k in ("all", "none")}; print(f"  step {s} loss {tot/(steps//6):.3f} {time.time()-t0:.0f}s | new rigs, cameras: exact {r['all']['exact']} sign {r['all']['sign_ok']} | without: {r['none']['exact']} {r['none']['sign_ok']}", flush=True); tot = 0.0
-            torch.save({"state": net.state_dict(), "kind": "outline"}, out)
-    lp, f, y = evaluate(net, D, va, "random", .5); k = torch.from_numpy(np.clip(np.round(y - f), -5, 5).astype(int) + 5); a = np.arange(.3, 2.01, .05)
-    net.temp.fill_(float(a[np.argmin([F.cross_entropy(torch.from_numpy(lp) * b, k).item() for b in a])])); torch.save({"state": net.state_dict(), "kind": "outline"}, out); print(f"temperature {net.temp.item():.2f}"); return net
+            r = {k: scores(*evaluate(net, D, va, k)) for k in ("all", "none")}
+            extra = ""
+            if R:
+                rf = scores(*evaluate(net, R, fva, "random", 0.0, 0.0)); extra = f" | found: exact {rf['exact']} sign {rf['sign_ok']} nll {rf['nll']}"
+            print(f"  step {s} loss {tot/(steps//6):.3f} {time.time()-t0:.0f}s | new rigs, cameras: exact {r['all']['exact']} sign {r['all']['sign_ok']} | without: {r['none']['exact']} {r['none']['sign_ok']}{extra}", flush=True); tot = 0.0
+            torch.save({"state": net.state_dict(), "kind": "outline", "arch": arch}, out)
+    lp, f, y = evaluate(net, R, fva, "random", 0.0, 0.0) if R else evaluate(net, D, va, "random", .5)
+    k = torch.from_numpy(np.clip(np.round(y - f), -5, 5).astype(int) + 5); a = np.arange(.3, 2.01, .05)
+    net.temp.fill_(float(a[np.argmin([F.cross_entropy(torch.from_numpy(lp) * b, k).item() for b in a])])); torch.save({"state": net.state_dict(), "kind": "outline", "arch": arch}, out); print(f"temperature {net.temp.item():.2f}"); return net
 
 
 def load(path, dev="cuda"):
-    z = torch.load(path, map_location=dev, weights_only=True); net = OutlineNet().to(dev); net.load_state_dict(z["state"]); return net.eval()
+    z = torch.load(path, map_location=dev, weights_only=True); net = OutlineNet(arch=z.get("arch", "mlp")).to(dev); net.load_state_dict(z["state"]); return net.eval()
 
 
 def report(net, paths, dev="cuda"):
@@ -201,5 +228,6 @@ def report(net, paths, dev="cuda"):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("out"); ap.add_argument("data", nargs="*"); ap.add_argument("--steps", type=int, default=12000)
-    ap.add_argument("--kind", default="random"); ap.add_argument("--found", nargs="*"); ap.add_argument("--start"); ap.add_argument("--exclude-held", action="store_true"); ap.add_argument("--test", nargs="*", default=["data/shape_round3", "data/shape_ribbon20"]); a = ap.parse_args()
-    os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True); net = train(a.data, a.out, a.exclude_held, a.steps, kind=a.kind, found=a.found, start=a.start) if a.data else load(a.out); report(net, a.test)
+    ap.add_argument("--kind", default="random"); ap.add_argument("--found", nargs="*"); ap.add_argument("--start"); ap.add_argument("--arch", default="mlp", choices=["mlp", "conv"])
+    ap.add_argument("--exclude-held", action="store_true"); ap.add_argument("--test", nargs="*", default=["data/shape_round3", "data/shape_ribbon20"]); a = ap.parse_args()
+    os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True); net = train(a.data, a.out, a.exclude_held, a.steps, kind=a.kind, found=a.found, start=a.start, arch=a.arch) if a.data else load(a.out); report(net, a.test)

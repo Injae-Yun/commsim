@@ -10,9 +10,9 @@ import cv2
 import torch
 from .finder import SIZE, outline
 from .reach import camera_row, hints, project, reachable
-from .outline import N, T, Shapes, forward
+from .outline import N, T, Shapes, forward, mirrored
 from .shape_data import rig_vector, shapes
-from .vision import at_candidates, scores
+from .vision import at_candidates, scores, wrap
 
 
 def film(a):
@@ -80,12 +80,56 @@ def judge(path, reader, dev="cuda"):
         L, Fr, Y = [], [], []; torch.manual_seed(0); gen = torch.Generator(dev).manual_seed(0)
         for j in last.split(256):
             q, x, y = D.clips(j, kind, gen); m = (j[:, None] - torch.arange(T - 1, -1, -1, device=dev)).reshape(-1)
-            if real: q[0] = O[m]; q[1] = ok[m] & torch.tensor([kind != "walls", kind != "top", kind != "top"], device=dev)
+            if real: q[0] = O[m]; q[1] = ok[m] & torch.tensor([kind != "walls", kind != "top", kind != "top"], device=dev); q[2] = D.C[m]
             g = forward(rd, q, x, True)[:, -1] * rd.temp; f = q[-1].view(len(j), T)[:, -1]; L.append(at_candidates(g, f).log_softmax(1)); Fr.append(f); Y.append(y.view(len(j), T)[:, -1])
         res[name] = scores(*[torch.cat(v).cpu().numpy() for v in (L, Fr, Y)])
     print(f"{os.path.basename(path)}: {len(last)} clips, {len(np.unique(D.ep))} rigs")
     for k, s in res.items(): print(f"  {k:16s} exact {s['exact']:.3f} within1 {s['within1']:.3f} sign {s['sign_ok']:.3f} | sure {s['sure_share']:.2f}, then right {s['sure_exact']:.3f}", flush=True)
     return res
+
+
+class OutlineReader:
+    """Live twist reader: top + wall camera pictures -> cable finder -> outline twist reader -> log-density on GRID."""
+    needs_walls = True
+
+    def __init__(self, finder_path, reader_path, cameras="all", dev=None):
+        from . import finder as fm, outline as ol
+        self.dev = dev or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.finder = fm.load(finder_path, self.dev); self.reader = ol.load(reader_path, self.dev)
+        self.cameras = cameras; self.reset()
+
+    def reset(self):
+        self.z, self.x = [], []
+
+    @torch.no_grad()
+    def __call__(self, rgb, cfg, cam, end, heading, history, motor, walls=()):
+        from . import finder as fm
+        from .geometry import FisheyeModel
+        rows = [camera_row(cam, False)] + [camera_row(FisheyeModel(w, cfg.arena), True) for w in cfg.wall_cameras[:2]]
+        imgs = [rgb, *walls[:2]]; active = [self.cameras != "walls", *(self.cameras != "top" for _ in rows[1:])]
+        top = np.array([0, 0, cfg.commutator.z]); use = [j for j, a in enumerate(active) if a]
+        prep = []
+        for j in use:
+            w = rows[j]; a, seen = project(w, top)
+            im = cv2.resize(imgs[j], (SIZE, SIZE), interpolation=cv2.INTER_AREA)
+            prep.append((im, hints(reachable(w, top, end, cfg.cable.length), a if seen else None, project(w, end)[0])))
+        O = np.zeros((len(rows), N, 5), np.float32); ok = np.zeros(len(rows), bool)
+        if prep:
+            x, h = fm.to_input(prep, self.dev)
+            with torch.autocast(self.dev): o = self.finder(x, h)
+            for j, oj in zip(use, o.float().cpu()):
+                w = rows[j]; O[j], ok[j] = measured(oj, w, end, np.arctan(SIZE / 2 / w[12]) if w[12] > 0 else 1.5707)
+        to = lambda a: torch.as_tensor(a, dtype=torch.float32, device=self.dev)
+        obs = to(O)[None]; vis = torch.as_tensor(ok, dtype=torch.bool, device=self.dev)[None]
+        centre = to(np.array([r[:3] for r in rows]))[None]; rig = to(rig_vector(cfg))[None]
+        pos = to(end)[None]; yaw = to([heading]); f = to([wrap(heading - motor)])
+        o2, c2, p2, h2, f2 = mirrored(obs, centre, pos, yaw, f)
+        z = self.reader.encode(torch.cat([obs, o2]), torch.cat([vis, vis]), torch.cat([centre, c2]),
+                               torch.cat([rig, rig]), torch.cat([pos, p2]), torch.cat([yaw, h2]), torch.cat([f, f2]))
+        self.z = [*self.z, z][-T:]; self.x = [*self.x, history.a[-1] - history.m[-1]][-T:]
+        d = torch.tensor(np.diff(self.x, prepend=self.x[0]), dtype=torch.float32, device=self.dev)
+        g = self.reader.combine(torch.stack(self.z, 1), torch.stack([d, -d]))[:, -1].float()
+        return ((g[0] + g[1].flip(0)) / 2 * self.reader.temp).log_softmax(0).cpu().numpy()
 
 
 if __name__ == "__main__":

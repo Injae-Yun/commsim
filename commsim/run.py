@@ -57,7 +57,11 @@ def run(cfg, method="fusion", reader=None, seconds=120, video=None, start_twist=
         rgb = rc.frame(); head = None if blind else tr(rgb); hist.push(head, com); z = None
         if fuse and head is None: reader.reset()
         if fuse and head is not None and i % every == 0:
-            z = reader(rgb, cfg, cam, cam.on_plane(tr.pixel, sim.dim[4]), head, hist, com)
+            end = cam.on_plane(tr.pixel, sim.dim[4])
+            if getattr(reader, "needs_walls", False):
+                z = reader(rgb, cfg, cam, end, head, hist, com, walls=rc.wall_frames())
+            else:
+                z = reader(rgb, cfg, cam, end, head, hist, com)
         e = est.update(head, com, cal(z) if cal and z is not None else z, every * dt); conf = est.confidence
         if cal and z is not None:
             cal.add(z, e, conf)
@@ -81,12 +85,24 @@ def run(cfg, method="fusion", reader=None, seconds=120, video=None, start_twist=
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("config"); ap.add_argument("--method", default="fusion", choices=METHODS)
     ap.add_argument("--seconds", type=float, default=120); ap.add_argument("--video"); ap.add_argument("--seed", type=int)
-    ap.add_argument("--model", default="models/general.pt"); ap.add_argument("--start-twist", type=int, default=0); a = ap.parse_args()
+    ap.add_argument("--model", default="models/outline4_ft.pt"); ap.add_argument("--finder", default="models/finder2.pt")
+    ap.add_argument("--cameras", default="all", choices=["all", "walls", "top"]); ap.add_argument("--start-twist", type=int, default=0)
+    ap.add_argument("--memory", action="store_true", help="add random lasting bends and leftover twist"); a = ap.parse_args()
     cfg = Config(cable=PRESETS[a.config]) if a.config in PRESETS else load(a.config)
     if a.seed is not None: cfg.animal.seed = a.seed
+    if a.memory:
+        from dataclasses import replace
+        from .general_data import with_memory
+        cfg = replace(cfg, cable=with_memory(cfg.cable, np.random.default_rng(cfg.animal.seed)))
     reader = None
     if a.method.startswith("fusion"):
-        from .vision import TwistReader
-        reader = TwistReader(a.model)
+        import torch
+        kind = torch.load(a.model, map_location="cpu", weights_only=True).get("kind")
+        if kind == "outline":
+            from .pictures_to_twist import OutlineReader
+            reader = OutlineReader(a.finder, a.model, a.cameras)
+        else:
+            from .vision import TwistReader
+            reader = TwistReader(a.model)
     m, _ = run(cfg, a.method, reader, a.seconds, a.video, a.start_twist)
     print(json.dumps({k: round(float(v), 3) for k, v in m.items()}, indent=1))
